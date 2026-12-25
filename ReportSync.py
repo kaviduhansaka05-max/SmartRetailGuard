@@ -1,4 +1,13 @@
-from Connector import post
+import http.client
+
+def post(host,path,token,body,mime):
+    cls=http.client.HTTPConnection if host=='127.0.0.1:8766' else http.client.HTTPSConnection
+    conn=cls(host,timeout=10)
+    try:
+        conn.request('POST',path,body,{'Content-Type':mime,'Authorization':'Bearer '+token})
+        response=conn.getresponse()
+        if not 200<=response.status<300:raise RuntimeError('HTTP '+str(response.status))
+    finally:conn.close()
 import tkinter as tk
 from tkinter import filedialog,simpledialog
 import threading,queue,re,json

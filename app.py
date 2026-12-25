@@ -1,5 +1,5 @@
 from flask import Flask, request as req, session, g, jsonify, abort, send_file, Response
-from sqlalchemy import create_engine,text
+from sqlalchemy import create_engine,text,event as sa_event
 from sqlalchemy.exc import IntegrityError
 from tenant_schema import upgrade
 from werkzeug.security import generate_password_hash,check_password_hash
@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from pathlib import Path
 from PIL import Image
 import monitoring
+import push_notifications as mobile_push
 from vision import owner_view
 import os,time,json,re,io,hashlib,secrets,threading,smtplib,ssl,base64,binascii
 from email.message import EmailMessage
@@ -23,6 +24,10 @@ if pg:
     from importlib.util import find_spec
     url=url.replace('postgresql://','postgresql+psycopg2://' if find_spec('psycopg2') else 'postgresql+psycopg://',1)
 db=create_engine(url,pool_pre_ping=True,connect_args={'sslmode':'require'} if pg else {})
+if not pg:
+    @sa_event.listens_for(db,'connect')
+    def sqlite_fk(conn,record):
+        conn.execute('PRAGMA foreign_keys=ON')
 def run(conn,stmt,**kw): return conn.execute(text(stmt),kw)
 def one(c,stmt,**kw): return run(c,stmt,**kw).mappings().first()
 if pg:
@@ -42,6 +47,8 @@ with db.begin() as c:
         if len(p)<12: raise RuntimeError('Use 12+ characters')
         run(c,"insert into srg_store(id,store,email,password_hash,token_hash,notify) values(1,'My shop',:e,:p,'',1)",e=os.environ['OWNER_EMAIL'].lower(),p=generate_password_hash(p))
     upgrade(c, pg)
+    mobile_push.upgrade_push(c, pg)
+push_config=mobile_push.configure(hosted)
 frames={}
 attempts=deque(maxlen=64)
 auth_lock=threading.Lock()
@@ -73,20 +80,29 @@ def guard():
         req.max_content_length=monitoring.MAX+1024*1024
         return
     if req.method=='POST' and (not req.is_json or req.headers.get('X-SRG')!='1'): abort(403)
-    if req.endpoint not in ('index','static','auth','state','health') and not g.store_id:abort(401)
+    if req.endpoint not in ('index','static','auth','state','health','service_worker') and not g.store_id:abort(401)
 @app.after_request
 def headers(r):
     r.headers.update({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"})
     return r
 @app.get('/')
 def index(): return send_file(BASE/'static/index.html')
+@app.get('/sw.js')
+def service_worker():
+    r=send_file(BASE/'static/sw.js',mimetype='application/javascript')
+    r.headers['Service-Worker-Allowed']='/'
+    return r
 @app.get('/health')
 def health(): return {'ok':True}
 @app.post('/auth')
 def auth():
     d=req.get_json(silent=True)
     if not isinstance(d,dict):abort(400)
-    if d.get('logout'): session.clear();return {}
+    if d.get('logout'):
+        with db.begin() as c:mobile_push.revoke_device(c,mobile_push.device_cookie(req))
+        session.clear()
+        r=jsonify(ok=True);r.delete_cookie(mobile_push.COOKIE,path='/',secure=hosted,httponly=True,samesite='Strict')
+        return r
     e=d.get('email','');p=d.get('password','')
     if not isinstance(e,str) or not isinstance(p,str) or len(e)>254 or len(p)>256:abort(400)
     e=e.strip().lower()
@@ -111,6 +127,7 @@ def auth():
                 row=one(c,'select * from srg_store where lower(email)=:e'+('' if hosted else ' and id=1'),e=e)
                 if not row or not check_password_hash(row.password_hash,p):abort(401)
                 sid=row.id
+            mobile_push.revoke_device(c,mobile_push.device_cookie(req),except_store=sid)
     except IntegrityError:
         return {'error':'Unable to create this account. Try signing in or use a different email.'},409
     session.clear(); session['owner']=True;session['store_id']=sid;session.permanent=True
@@ -237,7 +254,7 @@ def import_report():
     items=d.get('events')
     if not isinstance(items,list) or len(items)>2000:abort(400)
     src=value(d.get('camera_id') or str(d.get('source_video','')).replace(chr(92),'/').split('/')[-1]) or 'Unassigned'
-    count=0
+    count=0;new_events=[]
     with db.begin() as c:
         for j,e in enumerate(items):
             if not isinstance(e,dict):abort(400)
@@ -249,8 +266,11 @@ def import_report():
             detail=' · '.join(str(x) for x in (e.get('reason') or e.get('details'),e.get('method'),f'{sec}s' if sec!=None else '',f"Track {e['track_id']}" if e.get('track_id')!=None else '',f"{e['points']} points" if 'points' in e else '') if x)
             key=digest(json.dumps([src,str(d.get('source_video','')).replace(chr(92),'/').split('/')[-1],e],sort_keys=True).encode())
             risk='Priority' if e.get('priority')==True or (not cash and ('THRESHOLD' in str(e.get('event_type')) or '100DOH' in str(e.get('method')))) else 'Review'
-            count+=run(c,"insert into srg_events(store_id,id,kind,title,details,source,risk,created,status,notes) values(:sid,:i,:k,:t,:d,:a,:r,:c,'New','') on conflict(store_id,id) do nothing",sid=g.store_id,i=key,k=kind,t=title,d=value(detail,1500),a=src,r=risk,c=time.time(),).rowcount
+            added=run(c,"insert into srg_events(store_id,id,kind,title,details,source,risk,created,status,notes) values(:sid,:i,:k,:t,:d,:a,:r,:c,'New','') on conflict(store_id,id) do nothing",sid=g.store_id,i=key,k=kind,t=title,d=value(detail,1500),a=src,r=risk,c=time.time(),).rowcount
+            if added:
+                count+=added;new_events.append({'id':key,'kind':kind})
         r=store(c)
+        mobile_push.enqueue_alerts(c,g.store_id,new_events)
     if count and r.notify and r.email_verified and os.getenv('SMTP_HOST'):threading.Thread(target=mail,args=(r.email,count),daemon=True).start()
     return {'added':count}
 @app.get('/download')
@@ -259,6 +279,7 @@ def publish_event(key,source,kind,title,rank,detail,stamp):
     with db.begin() as c:
         run(c,"insert into srg_events(store_id,id,kind,title,details,source,risk,created,status,notes) values(1,:i,:k,:t,:d,:a,:r,:c,'New','')",i=key,k=kind,t=title,d=value(detail,1500),a=source,r=rank,c=stamp)
         r=store(c,1)
+        mobile_push.enqueue_alerts(c,1,[{'id':key,'kind':kind}])
     if r and r.notify and r.email_verified and os.getenv('SMTP_HOST'):
         threading.Thread(target=mail,args=(r.email,1,owner_view(dict(kind=kind,title=title,risk=rank,source=source,details=detail))),daemon=True).start()
 
@@ -268,7 +289,9 @@ def rtc_registered():
     with db.connect() as c:
         return registered_ids(c)
 install_rtc(app, hosted, rtc_registered)
+mobile_push.install(app,db,hosted,push_config)
 if __name__=='__main__':
     import webbrowser,waitress
+    if hosted:mobile_push.start_worker(db,push_config,frames)
     if not hosted:threading.Timer(1,lambda:webbrowser.open('http://127.0.0.1:8766')).start()
     waitress.serve(app,host='0.0.0.0' if hosted else '127.0.0.1',port=int(os.getenv('PORT','8766')),threads=12)

@@ -85,6 +85,9 @@ function analyticsPage(){
 }
 document.addEventListener('change',async e=>{if(e.target.id!=='analytics-file'||!e.target.files[0])return;try{const r=JSON.parse(await e.target.files[0].text());if(r.format!=='SmartRetailGuard-Analytics-v3'||!Array.isArray(r.zone_statistics)||!Array.isArray(r.hourly_traffic))throw Error('Choose Analytics_Summary.json from the zone analyzer.');analyticsReport=r;render();toast('Analytics report loaded')}catch(err){alert(err.message)}});
 
+function mobilePushCard(){
+ return `<section class="card" id="mobile-push"><div class="push-summary"><h2>${icon(7)} Mobile notifications</h2><span class="push-state" id="push-state">Checking…</span></div><p>Receive phone alerts even when the app is closed. Install SmartRetailGuard on your phone, then enable notifications here.</p><small id="push-master"></small><div class="push-options"><label><input id="push-shopfloor" type="checkbox" checked> Theft-risk alerts</label><label><input id="push-cashier" type="checkbox" checked> Cashier anomalies</label><label><input id="push-offline" type="checkbox" checked> Camera feed interruptions</label></div><div class="push-actions"><button type="button" class="primary" data-push="enable" disabled>Enable on this device</button><button type="button" data-push="test" disabled>Send test notification</button><button type="button" data-push="save" disabled>Save preferences</button><button type="button" data-push="disable" disabled>Disable on this device</button><button type="button" id="push-install" data-push="install">Install app</button></div><p class="push-result" id="push-result" role="status" aria-live="polite"></p><p class="push-privacy">Lock-screen alerts contain no footage or customer names. Tap to sign in and review details. Signing out disables notifications for this device.</p></section>`
+}
 function render(){
  if(!data.store){login();return}
  const es=data.events,cs=data.cams,active=cs.find(x=>x.id===cam)||cs.find(x=>x.online)||cs[0]
@@ -99,8 +102,9 @@ function render(){
  }
  if(page===3)body=analyticsPage()
  if(page===4)body='<div class=grid>'+cs.map(preview).join('')+'</div>'+button('connect','+ Connect camera','primary')
- if(page===6)body=`<div class=grid><form class=card id=settings><h2>Store & notifications</h2>${field('Store name','store',data.store)}<p>${esc(data.email)} · ${data.db}</p><label><input type=checkbox name=notify ${data.notify?'checked':''}> Notify me about new alerts</label><p>Browser notifications require permission and an open dashboard. Email delivery ${data.mail?'configured':data.email_verified?'requires SMTP setup':'is disabled until email verification is available'}.</p><div class=row><button class=primary>Save settings</button>${button('allow','Enable browser alerts')}</div></form><section class=card><h2>Camera connections</h2><p>Pair a shop computer, download the connector or set up a legacy DVR.</p>${button('connect','Connect camera','primary')}<hr><h2>Device access</h2><p>${data.paired?'Replacing the token disconnects existing devices.':'Create a private token for the shop connector and report uploader.'}</p>${button('token',data.paired?'Replace token':'Create token')}</section><section class=card><h2>Detection reports</h2><p>Import cashier_report.json or FINAL_SUMMARY.json. The connector download includes Report Sync for automatic uploads.</p>${button('import','Import JSON')}</section></div>`
+ if(page===6)body=`<div class=grid><form class=card id=settings><h2>Store & notifications</h2>${field('Store name','store',data.store)}<p>${esc(data.email)} · ${data.db}</p><label><input type=checkbox name=notify ${data.notify?'checked':''}> Notify me about new alerts</label><p>${data.hosted?'Enable mobile Web Push in the next panel.':'Browser notifications require permission and an open dashboard.'} Email delivery ${data.mail?'configured':data.email_verified?'requires SMTP setup':'is disabled until email verification is available'}.</p><div class=row><button class=primary>Save settings</button>${data.hosted?'':button('allow','Enable browser alerts')}</div></form>${data.hosted?mobilePushCard():''}<section class=card><h2>Camera connections</h2><p>Pair a shop computer, download the connector or set up a legacy DVR.</p>${button('connect','Connect camera','primary')}<hr><h2>Device access</h2><p>${data.paired?'Replacing the token disconnects existing devices.':'Create a private token for the shop connector and report uploader.'}</p>${button('token',data.paired?'Replace token':'Create token')}</section><section class=card><h2>Detection reports</h2><p>Import cashier_report.json or FINAL_SUMMARY.json. The connector download includes Report Sync for automatic uploads.</p>${button('import','Import JSON')}</section></div>`
  root.innerHTML=`<aside>${brand}<nav>${pages.map((x,i)=>button('go:'+i,icon(i)+x,page===i?'current':'')).join('')}</nav><div class=shop>${esc(data.store)}<br><small>Asia / Colombo</small></div></aside><main><header><input id=search placeholder="Search incidents and sources…" value="${esc(search)}"><div class=row>${button('new',icon(7)+es.filter(x=>x.status==='New').length)}<span class=avatar>${esc(data.email[0].toUpperCase())}</span>${button('logout','Sign out')}</div></header><article><div class=spread><div><h1>${pages[page]}</h1><p>${page===2?'Review each cue before drawing conclusions.':esc(data.store)}</p></div>${page<2?button('connect','+ Connect camera','primary'):''}</div><br>${body}</article></main>`
+ window.SRGPush?.onRender()
 }
 function show(title,html){modal.innerHTML='<div class=spread><h2>'+title+'</h2>'+button('close','Close','link')+'</div>'+html;if(!modal.open)modal.showModal()}
 function freshSetup(mode){
@@ -157,7 +161,7 @@ document.addEventListener('click',async e=>{
  if(a==='section'){if(!$(id))showLanding();$(id)?.scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});return}
  if(a==='auth'){login(id);window.scrollTo(0,0);return}
  if(a==='close')return modal.close()
- if(a==='logout'){await api('auth',{logout:true});location.reload();return}
+ if(a==='logout'){await api('auth',{logout:true});await Promise.race([window.SRGPush?.afterLogout(),new Promise(r=>setTimeout(r,1500))]);location.reload();return}
  if(a==='go'||a==='new'||a==='reset'){reset();if(a==='go')page=+id;if(a==='new'){page=2;filter='New'}render();return}
  if(a==='event'){
  const x=data.events.find(x=>x.id===id)
@@ -223,14 +227,23 @@ async function sync(force=false){
       const title=alertTitle(e)
      const message=title+' · '+e.source+(why?' · '+why:'')+(fresh.length>1?' (+'+(fresh.length-1)+' more)':'')
      toast(message)
-     if(window.Notification?.permission==='granted')try{new Notification(title,{body:message.slice(title.length+3),tag:e.id})}catch{}
+     if(!next.hosted&&window.Notification?.permission==='granted')try{new Notification(title,{body:message.slice(title.length+3),tag:e.id})}catch{}
      if(sent.size>4000)sent=new Set(next.events.map(x=>x.id))
    }
  }
  let signature=d=>JSON.stringify([d?.events,d?.cams?.map(x=>[x.id,x.name,x.zone,x.online]),d?.store])
  if(force||signature(next)!==signature(data)){
  if(!force&&(modal.open||document.activeElement.matches('input,textarea,select')))return
- data=next;render()
+ const first=!data?.store;
+ data=next;
+ let target=null;
+ if(first){
+   const q=new URLSearchParams(location.search),view=q.get('view'),event=q.get('event');
+   if(view==='alerts'){page=2;if(/^[a-f0-9]{32,64}$/.test(event||'')&&next.events.some(x=>x.id===event))target=event;}
+   else if(view==='cameras')page=1;else if(view==='settings')page=6;
+   if(['alerts','cameras','settings'].includes(view))history.replaceState(null,'','/');
+ }
+ render();if(target)document.querySelector(`[data-a="event:${target}"]`)?.click();
  }
  document.querySelectorAll('[data-ai]').forEach(x=>{const c=next.cams.find(c=>c.id===x.dataset.ai);if(c){x.textContent=aiText(c);const old=data.cams.find(v=>v.id===c.id);if(old)old.analysis=c.analysis}})
 
