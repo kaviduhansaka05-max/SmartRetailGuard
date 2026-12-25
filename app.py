@@ -1,5 +1,7 @@
-from flask import Flask, request as req, session, jsonify, abort, send_file, Response
+from flask import Flask, request as req, session, g, jsonify, abort, send_file, Response
 from sqlalchemy import create_engine,text
+from sqlalchemy.exc import IntegrityError
+from tenant_schema import upgrade
 from werkzeug.security import generate_password_hash,check_password_hash
 from dotenv import load_dotenv
 from pathlib import Path
@@ -22,7 +24,7 @@ if pg:
     url=url.replace('postgresql://','postgresql+psycopg2://' if find_spec('psycopg2') else 'postgresql+psycopg://',1)
 db=create_engine(url,pool_pre_ping=True,connect_args={'sslmode':'require'} if pg else {})
 def run(conn,stmt,**kw): return conn.execute(text(stmt),kw)
-def one(c,s,**kw): return run(c,s,**kw).mappings().first()
+def one(c,stmt,**kw): return run(c,stmt,**kw).mappings().first()
 if pg:
     try:
         with db.connect() as conn:run(conn,'select 1')
@@ -35,34 +37,43 @@ with db.begin() as c:
     if not pg:
         for stmt in (BASE/'schema.sql').read_text().split('-- Supabase')[0].split(';'):
             if stmt.strip(): run(c,stmt)
-    if not one(c,'select * from srg_store') and hosted:
+    if not one(c,'select * from srg_store where id=1') and hosted:
         p=os.environ['OWNER_PASSWORD']
         if len(p)<12: raise RuntimeError('Use 12+ characters')
-        run(c,"insert into srg_store values(1,'My shop',:e,:p,'',1)",e=os.environ['OWNER_EMAIL'].lower(),p=generate_password_hash(p))
+        run(c,"insert into srg_store(id,store,email,password_hash,token_hash,notify) values(1,'My shop',:e,:p,'',1)",e=os.environ['OWNER_EMAIL'].lower(),p=generate_password_hash(p))
+    upgrade(c, pg)
 frames={}
-attempts=deque(maxlen=16)
+attempts=deque(maxlen=64)
+auth_lock=threading.Lock()
 def digest(b): return hashlib.sha256(b).hexdigest()
-def store(c): return one(c,'select * from srg_store where id=1')
+def store(c, sid=None): return one(c,'select * from srg_store where id=:s',s=sid if sid is not None else g.store_id)
+def frame_key(i): return (g.store_id,i) if hosted else i
+def registered_ids(c): return set(run(c,'select id from srg_cameras where store_id=:s',s=g.store_id).scalars())
 def value(v,n=120): return str(v or '').strip()[:n]
-def valid(v): return bool(re.fullmatch('[A-Za-z0-9_-]{1,64}',v))
+def valid(v): return isinstance(v,str) and bool(re.fullmatch('[A-Za-z0-9_-]{1,64}',v))
 @app.before_request
 def guard():
     if not hosted and req.host.split(':')[0] not in ('127.0.0.1','localhost'): abort(403)
     if req.endpoint in ('register','ingest','ingest_batch','push','rtc_poll','rtc_answer_post','rtc_stop'):
-        auth=req.headers.get('Authorization','')
-        with db.connect() as c: row=store(c)
-        if not row or not auth.startswith('Bearer ') or not secrets.compare_digest(row.token_hash,digest(auth[7:].encode())): abort(401)
+        a=req.headers.get('Authorization','')
+        if not a.startswith('Bearer ') or len(a)>256:abort(401)
+        with db.connect() as c:
+            row=one(c,"select id from srg_store where token_hash=:t and token_hash<>''"+('' if hosted else ' and id=1'),t=digest(a[7:].encode()))
+        if not row:abort(401)
+        g.store_id=row.id
         return
-    if hosted and (req.endpoint in ('set_camera','footage_upload','run_job')):
-        if not session.get('owner'):abort(401)
-        return jsonify(error='Run AI analysis on the local shop computer.'),409
+    g.store_id=session.get('store_id')
+    if not isinstance(g.store_id,int) or (not hosted and g.store_id!=1):g.store_id=None
+    if g.store_id is not None:
+        with db.connect() as c:
+            if not store(c):g.store_id=None;session.clear()
     if req.endpoint=='footage_upload':
-        if not session.get('owner'):abort(401)
+        if not g.store_id:abort(401)
         if req.headers.get('X-SRG')!='1' or req.mimetype!='multipart/form-data':abort(403)
         req.max_content_length=monitoring.MAX+1024*1024
         return
     if req.method=='POST' and (not req.is_json or req.headers.get('X-SRG')!='1'): abort(403)
-    if req.endpoint not in ('index','static','auth','state','health') and not session.get('owner'): abort(401)
+    if req.endpoint not in ('index','static','auth','state','health') and not g.store_id:abort(401)
 @app.after_request
 def headers(r):
     r.headers.update({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"})
@@ -73,45 +84,63 @@ def index(): return send_file(BASE/'static/index.html')
 def health(): return {'ok':True}
 @app.post('/auth')
 def auth():
-    d=req.json
+    d=req.get_json(silent=True)
+    if not isinstance(d,dict):abort(400)
     if d.get('logout'): session.clear();return {}
-    if len(attempts)>=16 and time.time()-attempts[0]<60: abort(429)
-    e=value(d.get('email')).lower()
-    p=d.get('password','')
-    with db.begin() as c:
-        row=store(c)
-        if not row and not hosted and d.get('setup') and '@' in e and 12<=len(p)<=256:
-            run(c,"insert into srg_store values(1,:s,:e,:p,'',1)",s=value(d.get('store')) or 'My shop',e=e,p=generate_password_hash(p))
-        elif not row or e!=row.email or not check_password_hash(row.password_hash,p):
-            attempts.append(time.time());abort(401)
-    session.clear();session['owner']=True;session.permanent=True
+    e=d.get('email','');p=d.get('password','')
+    if not isinstance(e,str) or not isinstance(p,str) or len(e)>254 or len(p)>256:abort(400)
+    e=e.strip().lower()
+    # The per-process limiter protects password hashing and account creation.
+    now=time.monotonic()
+    with auth_lock:
+        while attempts and now-attempts[0]>60:attempts.popleft()
+        if len(attempts)>=32:abort(429)
+        attempts.append(now)
+    signup=d.get('signup') is True and hosted
+    try:
+        with db.begin() as c:
+            first=not hosted and not store(c,1) and d.get('setup') is True
+            if signup or first:
+                name=d.get('store','')
+                if not isinstance(name,str) or not 1<=len(name.strip())<=120 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',e) or not 12<=len(p)<=256:
+                    return {'error':'Enter a store name, valid email and password with at least 12 characters.'},400
+                if d.get('confirm')!=p:return {'error':'Passwords do not match.'},400
+                sid=secrets.randbelow(2147483645)+2 if signup else 1
+                run(c,"insert into srg_store(id,store,email,password_hash,token_hash,notify,email_verified) values(:i,:s,:e,:p,'',1,:v)",i=sid,s=name.strip(),e=e,p=generate_password_hash(p),v=int(first))
+            else:
+                row=one(c,'select * from srg_store where lower(email)=:e'+('' if hosted else ' and id=1'),e=e)
+                if not row or not check_password_hash(row.password_hash,p):abort(401)
+                sid=row.id
+    except IntegrityError:
+        return {'error':'Unable to create this account. Try signing in or use a different email.'},409
+    session.clear(); session['owner']=True;session['store_id']=sid;session.permanent=True
     return {}
 @app.get('/state')
 def state():
     with db.connect() as c:
+        if not g.store_id:return {'setup':not hosted and not bool(store(c,1)), 'signup':hosted,'hosted':hosted}
         r=store(c)
-        if not session.get('owner') or not r:return {'setup':not bool(r)}
         cams=[]
-        for m in run(c,'select * from srg_cameras order by name').mappings():
-            ts=frames.get(m.id,(0,))[0]
-            cams.append(dict(m,analysis=monitoring.camera_info(m.id),online=time.time()-ts<15,ts=ts))
-        events=[owner_view(dict(x)) for x in run(c,'select * from srg_events order by created desc limit 2000').mappings()]
-        return dict(hosted=hosted,store=r.store,email=r.email,notify=r.notify,db='PostgreSQL' if pg else 'Local SQLite',cams=cams,events=events,paired=bool(r.token_hash),mail=bool(os.getenv('SMTP_HOST')))
+        for m in run(c,'select id,name,zone from srg_cameras where store_id=:s order by name',s=g.store_id).mappings():
+            ts=frames.get(frame_key(m.id),(0,))[0]
+            cams.append(dict(m,analysis={'mode':'off','zones':{},'info':'Analysis on shop computer','warnings':[],'processed':0} if hosted else monitoring.camera_info(m.id),online=time.time()-ts<15,ts=ts))
+        events=[owner_view(dict(x)) for x in run(c,'select id,kind,title,details,source,risk,created,status,notes from srg_events where store_id=:s order by created desc limit 2000',s=g.store_id).mappings()]
+        return dict(hosted=hosted,store=r.store,email=r.email,notify=r.notify,db='PostgreSQL' if pg else 'Local SQLite',cams=cams,events=events,paired=bool(r.token_hash),email_verified=bool(r.email_verified),mail=bool(r.email_verified and os.getenv('SMTP_HOST')))
 @app.post('/manage')
 def manage():
     d=req.json
     with db.begin() as c:
         if 'token' in d:
             t=secrets.token_urlsafe(32)
-            run(c,'update srg_store set token_hash=:t where id=1',t=digest(t.encode()))
+            run(c,'update srg_store set token_hash=:t where id=:sid',t=digest(t.encode()),sid=g.store_id)
             return {'token':t}
         if 'store' in d:
-            run(c,'update srg_store set store=:s,notify=:n where id=1',s=value(d['store']) or 'My shop',n=int(bool(d['notify'])))
+            run(c,'update srg_store set store=:s,notify=:n where id=:sid',s=value(d['store']) or 'My shop',n=int(bool(d['notify'])),sid=g.store_id)
         elif 'zone' in d:
             if not valid(d['id']):abort(400)
-            run(c,'insert into srg_cameras values(:i,:n,:z) on conflict(id) do update set name=:n,zone=:z',i=d['id'],n=value(d['name']) or d['id'],z=value(d['zone']))
+            run(c,'insert into srg_cameras(store_id,id,name,zone) values(:sid,:i,:n,:z) on conflict(store_id,id) do update set name=:n,zone=:z',sid=g.store_id,i=d['id'],n=value(d['name']) or d['id'],z=value(d['zone']))
         elif d.get('status') in ('New','Reviewing','Resolved','Dismissed'):
-            run(c,'update srg_events set status=:s,notes=:n where id=:i',s=d['status'],n=value(d['notes'],1500),i=d['id'])
+            run(c,'update srg_events set status=:s,notes=:n where id=:i and store_id=:sid',sid=g.store_id,s=d['status'],n=value(d['notes'],1500),i=d['id'])
         else:abort(400)
     return {}
 @app.post('/api/register')
@@ -120,12 +149,12 @@ def register():
     i=d.get('camera_id','')
     if not valid(i):abort(400)
     with db.begin() as c:
-        run(c,"insert into srg_cameras values(:i,:n,'') on conflict(id) do nothing",i=i,n=value(d.get('display_name')) or i)
+        run(c,"insert into srg_cameras(store_id,id,name,zone) values(:sid,:i,:n,'') on conflict(store_id,id) do nothing",sid=g.store_id,i=i,n=value(d.get('display_name')) or i)
     return {'ok':True}
 @app.post('/api/ingest/<i>')
 def ingest(i):
     with db.connect() as c:
-        if not one(c,'select id from srg_cameras where id=:i',i=i):abort(404)
+        if not one(c,'select id from srg_cameras where id=:i and store_id=:sid',i=i,sid=g.store_id):abort(404)
     try:
         im=Image.open(io.BytesIO(req.data))
         if im.format!='JPEG' or im.width*im.height>9000000:abort(400)
@@ -137,7 +166,7 @@ def ingest(i):
             im.thumbnail((1280,720));b=io.BytesIO();im.convert('RGB').save(b,'JPEG',quality=84)
             payload=b.getvalue()
     except (OSError,ValueError):abort(400)
-    frames[i]=(time.time(),payload)
+    frames[frame_key(i)]=(time.time(),payload)
     if not hosted:monitoring.receive(i,*frames[i])
     return '',204
 @app.post('/api/ingest-batch')
@@ -148,7 +177,7 @@ def ingest_batch():
     if not isinstance(batch,dict) or not 1<=len(batch)<=16:abort(400)
     if any(not isinstance(i,str) or not valid(i) for i in batch):abort(400)
     with db.connect() as c:
-        registered=set(run(c,'select id from srg_cameras').scalars())
+        registered=registered_ids(c)
     if not set(batch).issubset(registered):abort(404)
     decoded={}
     try:
@@ -162,7 +191,7 @@ def ingest_batch():
     except (OSError,ValueError,binascii.Error):abort(400)
     stamp=time.time()
     for i,payload in decoded.items():
-        frames[i]=(stamp,payload)
+        frames[frame_key(i)]=(stamp,payload)
         if not hosted:monitoring.receive(i,stamp,payload)
     return '',204
 
@@ -177,7 +206,7 @@ def preview_batch():
     out={}
     now=time.time()
     for i,seq in known.items():
-        stamp,raw=frames.get(i,(0,None))
+        stamp,raw=frames.get(frame_key(i),(0,None))
         if raw is None or now-stamp>15:continue
         marker=str(stamp)
         if marker!=seq:
@@ -186,9 +215,9 @@ def preview_batch():
 
 @app.get('/frame/<i>')
 def frame(i):
-    t,b=frames.get(i,(0,None))
+    t,b=frames.get(frame_key(i),(0,None))
     if time.time()-t>15:abort(404)
-    return Response(monitoring.preview(i,b),mimetype='image/jpeg')
+    return Response(b if hosted else monitoring.preview(i,b),mimetype='image/jpeg')
 def mail(address,count,summary=None):
     try:
         msg=EmailMessage()
@@ -220,24 +249,24 @@ def import_report():
             detail=' · '.join(str(x) for x in (e.get('reason') or e.get('details'),e.get('method'),f'{sec}s' if sec!=None else '',f"Track {e['track_id']}" if e.get('track_id')!=None else '',f"{e['points']} points" if 'points' in e else '') if x)
             key=digest(json.dumps([src,str(d.get('source_video','')).replace(chr(92),'/').split('/')[-1],e],sort_keys=True).encode())
             risk='Priority' if e.get('priority')==True or (not cash and ('THRESHOLD' in str(e.get('event_type')) or '100DOH' in str(e.get('method')))) else 'Review'
-            count+=run(c,"insert into srg_events values(:i,:k,:t,:d,:a,:r,:c,'New','') on conflict(id) do nothing",i=key,k=kind,t=title,d=value(detail,1500),a=src,r=risk,c=time.time(),).rowcount
+            count+=run(c,"insert into srg_events(store_id,id,kind,title,details,source,risk,created,status,notes) values(:sid,:i,:k,:t,:d,:a,:r,:c,'New','') on conflict(store_id,id) do nothing",sid=g.store_id,i=key,k=kind,t=title,d=value(detail,1500),a=src,r=risk,c=time.time(),).rowcount
         r=store(c)
-    if count and r.notify and os.getenv('SMTP_HOST'):threading.Thread(target=mail,args=(r.email,count),daemon=True).start()
+    if count and r.notify and r.email_verified and os.getenv('SMTP_HOST'):threading.Thread(target=mail,args=(r.email,count),daemon=True).start()
     return {'added':count}
 @app.get('/download')
 def download():return send_file(BASE/'Connector.zip',as_attachment=True)
 def publish_event(key,source,kind,title,rank,detail,stamp):
     with db.begin() as c:
-        run(c,"insert into srg_events values(:i,:k,:t,:d,:a,:r,:c,'New','')",i=key,k=kind,t=title,d=value(detail,1500),a=source,r=rank,c=stamp)
-        r=store(c)
-    if r and r.notify and os.getenv('SMTP_HOST'):
+        run(c,"insert into srg_events(store_id,id,kind,title,details,source,risk,created,status,notes) values(1,:i,:k,:t,:d,:a,:r,:c,'New','')",i=key,k=kind,t=title,d=value(detail,1500),a=source,r=rank,c=stamp)
+        r=store(c,1)
+    if r and r.notify and r.email_verified and os.getenv('SMTP_HOST'):
         threading.Thread(target=mail,args=(r.email,1,owner_view(dict(kind=kind,title=title,risk=rank,source=source,details=detail))),daemon=True).start()
 
-monitoring.install(app,publish_event,frames)
+if not hosted:monitoring.install(app,publish_event,frames)
 from rtc_server import install as install_rtc
 def rtc_registered():
     with db.connect() as c:
-        return set(run(c,'select id from srg_cameras').scalars())
+        return registered_ids(c)
 install_rtc(app, hosted, rtc_registered)
 if __name__=='__main__':
     import webbrowser,waitress

@@ -54,6 +54,7 @@
   }
   const asset=k=>'/footage/job/'+id+'/asset/'+k;
   function enhance(){
+    if(typeof data==='undefined'||!data?.store||data.hosted)return;
     const views=root.querySelectorAll('.card .view');
     for(const view of views){
       const card=view.closest('.card');

@@ -5,7 +5,7 @@ import threading
 import time
 
 def install(app, hosted, registered):
-    from flask import request, abort
+    from flask import request, abort, g
     lock = threading.RLock()
     sessions, available = {}, {}
     def ice_servers():
@@ -43,7 +43,7 @@ def install(app, hosted, registered):
         body()
         with lock:
             clean()
-            return {'available': sorted(available), 'iceServers': ice_servers()}
+            return {'available': sorted(i for shop,i in available if shop==g.store_id), 'iceServers': ice_servers()}
     @app.post('/rtc/offer')
     def rtc_offer():
         d = body()
@@ -53,12 +53,12 @@ def install(app, hosted, registered):
         offer = sdp(d, 'offer')
         with lock:
             clean()
-            if camera not in available:
+            if (g.store_id,camera) not in available:
                 abort(409)
-            if len(sessions) >= 32:
+            if sum(s['shop']==g.store_id for s in sessions.values()) >= 32:
                 abort(429)
             sid = secrets.token_urlsafe(24)
-            sessions[sid] = dict(camera=camera, offer=offer, expires=time.monotonic()+60,
+            sessions[sid] = dict(shop=g.store_id,camera=camera, offer=offer, expires=time.monotonic()+60,
                                  status='pending', connector=None)
             return {'id': sid}
     @app.post('/rtc/answer')
@@ -70,7 +70,7 @@ def install(app, hosted, registered):
         with lock:
             clean()
             s = sessions.get(sid)
-            if s is None:
+            if s is None or s['shop'] != g.store_id:
                 return {'status': 'expired'}
             s['expires'] = time.monotonic()+60
             return {'status': s['status'], 'sdp': s.get('answer')}
@@ -81,7 +81,8 @@ def install(app, hosted, registered):
         if not isinstance(sid, str):
             abort(400)
         with lock:
-            sessions.pop(sid, None)
+            s=sessions.get(sid)
+            if s and s['shop']==g.store_id:sessions.pop(sid,None)
         return {'ok': True}
     @app.post('/api/rtc/poll')
     def rtc_poll():
@@ -95,10 +96,10 @@ def install(app, hosted, registered):
         with lock:
             clean()
             for i in allowed:
-                available[i] = time.monotonic()+5
+                available[g.store_id,i] = time.monotonic()+5
             offers, active = [], []
             for sid, s in sessions.items():
-                if s['camera'] not in allowed:
+                if s['shop'] != g.store_id or s['camera'] not in allowed:
                     continue
                 if s['status'] == 'pending':
                     s['status'], s['connector'] = 'claimed', connector
@@ -116,7 +117,7 @@ def install(app, hosted, registered):
         with lock:
             clean()
             s = sessions.get(sid)
-            if not s or s['connector'] != d.get('connector'):
+            if not s or s['shop'] != g.store_id or s['connector'] != d.get('connector'):
                 abort(404)
             s['status'] = 'failed' if answer is None else 'answered'
             s['answer'] = answer
@@ -130,8 +131,8 @@ def install(app, hosted, registered):
             abort(400)
         with lock:
             for sid,s in list(sessions.items()):
-                if s['connector'] == connector:
+                if s['shop']==g.store_id and s['connector'] == connector:
                     del sessions[sid]
             for i in ids:
-                available.pop(i,None)
+                available.pop((g.store_id,i),None)
         return {'ok':True}
