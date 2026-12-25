@@ -1,0 +1,245 @@
+from flask import Flask, request as req, session, jsonify, abort, send_file, Response
+from sqlalchemy import create_engine,text
+from werkzeug.security import generate_password_hash,check_password_hash
+from dotenv import load_dotenv
+from pathlib import Path
+from PIL import Image
+import monitoring
+from vision import owner_view
+import os,time,json,re,io,hashlib,secrets,threading,smtplib,ssl,base64,binascii
+from email.message import EmailMessage
+from collections import deque
+BASE=Path(__file__).resolve().parent
+load_dotenv(BASE/'.env')
+app=Flask(__name__)
+hosted=os.getenv('HOSTED')=='1'
+url=os.getenv('DATABASE_URL') or 'sqlite:///'+str(BASE/'store.db')
+if hosted and (not url.startswith('postgresql://') or len(os.getenv('SECRET_KEY',''))<32): raise RuntimeError('Hosted mode requires PostgreSQL and SECRET_KEY')
+app.config.update(MAX_CONTENT_LENGTH=6000000,SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32),SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=hosted,SESSION_COOKIE_SAMESITE='Strict',PERMANENT_SESSION_LIFETIME=28800)
+pg=url.startswith('postgresql://')
+if pg:
+    from importlib.util import find_spec
+    url=url.replace('postgresql://','postgresql+psycopg2://' if find_spec('psycopg2') else 'postgresql+psycopg://',1)
+db=create_engine(url,pool_pre_ping=True,connect_args={'sslmode':'require'} if pg else {})
+def run(conn,stmt,**kw): return conn.execute(text(stmt),kw)
+def one(c,s,**kw): return run(c,s,**kw).mappings().first()
+if pg:
+    try:
+        with db.connect() as conn:run(conn,'select 1')
+    except Exception as exc:
+        reason=str(exc).lower()
+        if any(x in reason for x in ('resolve host','getaddrinfo','translate host')):
+            raise SystemExit('Supabase hostname could not be resolved. Check the pooler hostname in .env and your DNS connection. See README_WEB.txt.') from None
+        raise SystemExit('PostgreSQL is unavailable. Verify the database URL, password and network. See README_WEB.txt.') from None
+with db.begin() as c:
+    if not pg:
+        for stmt in (BASE/'schema.sql').read_text().split('-- Supabase')[0].split(';'):
+            if stmt.strip(): run(c,stmt)
+    if not one(c,'select * from srg_store') and hosted:
+        p=os.environ['OWNER_PASSWORD']
+        if len(p)<12: raise RuntimeError('Use 12+ characters')
+        run(c,"insert into srg_store values(1,'My shop',:e,:p,'',1)",e=os.environ['OWNER_EMAIL'].lower(),p=generate_password_hash(p))
+frames={}
+attempts=deque(maxlen=16)
+def digest(b): return hashlib.sha256(b).hexdigest()
+def store(c): return one(c,'select * from srg_store where id=1')
+def value(v,n=120): return str(v or '').strip()[:n]
+def valid(v): return bool(re.fullmatch('[A-Za-z0-9_-]{1,64}',v))
+@app.before_request
+def guard():
+    if not hosted and req.host.split(':')[0] not in ('127.0.0.1','localhost'): abort(403)
+    if req.endpoint in ('register','ingest','ingest_batch','push','rtc_poll','rtc_answer_post','rtc_stop'):
+        auth=req.headers.get('Authorization','')
+        with db.connect() as c: row=store(c)
+        if not row or not auth.startswith('Bearer ') or not secrets.compare_digest(row.token_hash,digest(auth[7:].encode())): abort(401)
+        return
+    if hosted and (req.endpoint in ('set_camera','footage_upload','run_job')):
+        if not session.get('owner'):abort(401)
+        return jsonify(error='Run AI analysis on the local shop computer.'),409
+    if req.endpoint=='footage_upload':
+        if not session.get('owner'):abort(401)
+        if req.headers.get('X-SRG')!='1' or req.mimetype!='multipart/form-data':abort(403)
+        req.max_content_length=monitoring.MAX+1024*1024
+        return
+    if req.method=='POST' and (not req.is_json or req.headers.get('X-SRG')!='1'): abort(403)
+    if req.endpoint not in ('index','static','auth','state','health') and not session.get('owner'): abort(401)
+@app.after_request
+def headers(r):
+    r.headers.update({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"})
+    return r
+@app.get('/')
+def index(): return send_file(BASE/'static/index.html')
+@app.get('/health')
+def health(): return {'ok':True}
+@app.post('/auth')
+def auth():
+    d=req.json
+    if d.get('logout'): session.clear();return {}
+    if len(attempts)>=16 and time.time()-attempts[0]<60: abort(429)
+    e=value(d.get('email')).lower()
+    p=d.get('password','')
+    with db.begin() as c:
+        row=store(c)
+        if not row and not hosted and d.get('setup') and '@' in e and 12<=len(p)<=256:
+            run(c,"insert into srg_store values(1,:s,:e,:p,'',1)",s=value(d.get('store')) or 'My shop',e=e,p=generate_password_hash(p))
+        elif not row or e!=row.email or not check_password_hash(row.password_hash,p):
+            attempts.append(time.time());abort(401)
+    session.clear();session['owner']=True;session.permanent=True
+    return {}
+@app.get('/state')
+def state():
+    with db.connect() as c:
+        r=store(c)
+        if not session.get('owner') or not r:return {'setup':not bool(r)}
+        cams=[]
+        for m in run(c,'select * from srg_cameras order by name').mappings():
+            ts=frames.get(m.id,(0,))[0]
+            cams.append(dict(m,analysis=monitoring.camera_info(m.id),online=time.time()-ts<15,ts=ts))
+        events=[owner_view(dict(x)) for x in run(c,'select * from srg_events order by created desc limit 2000').mappings()]
+        return dict(hosted=hosted,store=r.store,email=r.email,notify=r.notify,db='PostgreSQL' if pg else 'Local SQLite',cams=cams,events=events,paired=bool(r.token_hash),mail=bool(os.getenv('SMTP_HOST')))
+@app.post('/manage')
+def manage():
+    d=req.json
+    with db.begin() as c:
+        if 'token' in d:
+            t=secrets.token_urlsafe(32)
+            run(c,'update srg_store set token_hash=:t where id=1',t=digest(t.encode()))
+            return {'token':t}
+        if 'store' in d:
+            run(c,'update srg_store set store=:s,notify=:n where id=1',s=value(d['store']) or 'My shop',n=int(bool(d['notify'])))
+        elif 'zone' in d:
+            if not valid(d['id']):abort(400)
+            run(c,'insert into srg_cameras values(:i,:n,:z) on conflict(id) do update set name=:n,zone=:z',i=d['id'],n=value(d['name']) or d['id'],z=value(d['zone']))
+        elif d.get('status') in ('New','Reviewing','Resolved','Dismissed'):
+            run(c,'update srg_events set status=:s,notes=:n where id=:i',s=d['status'],n=value(d['notes'],1500),i=d['id'])
+        else:abort(400)
+    return {}
+@app.post('/api/register')
+def register():
+    d=req.json
+    i=d.get('camera_id','')
+    if not valid(i):abort(400)
+    with db.begin() as c:
+        run(c,"insert into srg_cameras values(:i,:n,'') on conflict(id) do nothing",i=i,n=value(d.get('display_name')) or i)
+    return {'ok':True}
+@app.post('/api/ingest/<i>')
+def ingest(i):
+    with db.connect() as c:
+        if not one(c,'select id from srg_cameras where id=:i',i=i):abort(404)
+    try:
+        im=Image.open(io.BytesIO(req.data))
+        if im.format!='JPEG' or im.width*im.height>9000000:abort(400)
+        # Validate/decode the JPEG once; camera connectors already encode JPEG.
+        im.load()
+        if im.width<=1280 and im.height<=720 and im.mode=='RGB':
+            payload=req.data
+        else:
+            im.thumbnail((1280,720));b=io.BytesIO();im.convert('RGB').save(b,'JPEG',quality=84)
+            payload=b.getvalue()
+    except (OSError,ValueError):abort(400)
+    frames[i]=(time.time(),payload)
+    if not hosted:monitoring.receive(i,*frames[i])
+    return '',204
+@app.post('/api/ingest-batch')
+def ingest_batch():
+    # One authenticated request and one camera registry read for the grid.
+    obj=req.get_json(silent=True)
+    batch=obj.get('frames') if isinstance(obj,dict) else None
+    if not isinstance(batch,dict) or not 1<=len(batch)<=16:abort(400)
+    if any(not isinstance(i,str) or not valid(i) for i in batch):abort(400)
+    with db.connect() as c:
+        registered=set(run(c,'select id from srg_cameras').scalars())
+    if not set(batch).issubset(registered):abort(404)
+    decoded={}
+    try:
+        for i,encoded in batch.items():
+            if not isinstance(encoded,str) or len(encoded)>2000000:abort(400)
+            payload=base64.b64decode(encoded,validate=True)
+            with Image.open(io.BytesIO(payload)) as im:
+                if im.format!='JPEG' or im.width>1280 or im.height>720 or min(im.size)<16 or im.mode!='RGB':abort(400)
+                im.load()
+            decoded[i]=payload
+    except (OSError,ValueError,binascii.Error):abort(400)
+    stamp=time.time()
+    for i,payload in decoded.items():
+        frames[i]=(stamp,payload)
+        if not hosted:monitoring.receive(i,stamp,payload)
+    return '',204
+
+@app.post('/preview-batch')
+def preview_batch():
+    # The normal owner-session and CSRF checks apply. Only frames that
+    # changed are returned, without waiting for detection.
+    obj=req.get_json(silent=True)
+    known=obj.get('known') if isinstance(obj,dict) else None
+    if not isinstance(known,dict) or len(known)>16:abort(400)
+    if any(not isinstance(i,str) or not valid(i) or not isinstance(v,str) or len(v)>64 for i,v in known.items()):abort(400)
+    out={}
+    now=time.time()
+    for i,seq in known.items():
+        stamp,raw=frames.get(i,(0,None))
+        if raw is None or now-stamp>15:continue
+        marker=str(stamp)
+        if marker!=seq:
+            out[i]={'seq':marker,'jpeg':base64.b64encode(raw).decode('ascii')}
+    return {'frames':out,'transport':'batch-v2'}
+
+@app.get('/frame/<i>')
+def frame(i):
+    t,b=frames.get(i,(0,None))
+    if time.time()-t>15:abort(404)
+    return Response(monitoring.preview(i,b),mimetype='image/jpeg')
+def mail(address,count,summary=None):
+    try:
+        msg=EmailMessage()
+        msg['Subject']='SmartRetailGuard • '+(summary['title'] if summary else 'New activity for review')
+        msg['From']=os.environ['SMTP_USER'];msg['To']=address
+        body=(f"{summary['risk']} · {summary['source']}\n{summary['details']}" if summary else f'{count} new alerts.')
+        msg.set_content(body+'\nSign in to review the footage before taking action.')
+        with smtplib.SMTP_SSL(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','465')),context=ssl.create_default_context(),timeout=15) as smtp:
+            smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(msg)
+    except Exception:app.logger.warning('Email delivery failed. Check SMTP configuration.')
+@app.post('/api/events')
+def push():return import_report()
+@app.post('/import')
+def import_report():
+    d=req.json
+    if not isinstance(d,dict):abort(400)
+    items=d.get('events')
+    if not isinstance(items,list) or len(items)>2000:abort(400)
+    src=value(d.get('camera_id') or str(d.get('source_video','')).replace(chr(92),'/').split('/')[-1]) or 'Unassigned'
+    count=0
+    with db.begin() as c:
+        for j,e in enumerate(items):
+            if not isinstance(e,dict):abort(400)
+            cash='behaviour' not in e and ('event_type' in e or 'label' in e)
+            title=value(e.get('label') or e.get('behaviour') or e.get('event_type'))
+            if not title:abort(400)
+            kind='Cashier' if cash else 'Shop floor'
+            sec=e.get('video_seconds',e.get('time_s'))
+            detail=' · '.join(str(x) for x in (e.get('reason') or e.get('details'),e.get('method'),f'{sec}s' if sec!=None else '',f"Track {e['track_id']}" if e.get('track_id')!=None else '',f"{e['points']} points" if 'points' in e else '') if x)
+            key=digest(json.dumps([src,str(d.get('source_video','')).replace(chr(92),'/').split('/')[-1],e],sort_keys=True).encode())
+            risk='Priority' if e.get('priority')==True or (not cash and ('THRESHOLD' in str(e.get('event_type')) or '100DOH' in str(e.get('method')))) else 'Review'
+            count+=run(c,"insert into srg_events values(:i,:k,:t,:d,:a,:r,:c,'New','') on conflict(id) do nothing",i=key,k=kind,t=title,d=value(detail,1500),a=src,r=risk,c=time.time(),).rowcount
+        r=store(c)
+    if count and r.notify and os.getenv('SMTP_HOST'):threading.Thread(target=mail,args=(r.email,count),daemon=True).start()
+    return {'added':count}
+@app.get('/download')
+def download():return send_file(BASE/'Connector.zip',as_attachment=True)
+def publish_event(key,source,kind,title,rank,detail,stamp):
+    with db.begin() as c:
+        run(c,"insert into srg_events values(:i,:k,:t,:d,:a,:r,:c,'New','')",i=key,k=kind,t=title,d=value(detail,1500),a=source,r=rank,c=stamp)
+        r=store(c)
+    if r and r.notify and os.getenv('SMTP_HOST'):
+        threading.Thread(target=mail,args=(r.email,1,owner_view(dict(kind=kind,title=title,risk=rank,source=source,details=detail))),daemon=True).start()
+
+monitoring.install(app,publish_event,frames)
+from rtc_server import install as install_rtc
+def rtc_registered():
+    with db.connect() as c:
+        return set(run(c,'select id from srg_cameras').scalars())
+install_rtc(app, hosted, rtc_registered)
+if __name__=='__main__':
+    import webbrowser,waitress
+    if not hosted:threading.Timer(1,lambda:webbrowser.open('http://127.0.0.1:8766')).start()
+    waitress.serve(app,host='0.0.0.0' if hosted else '127.0.0.1',port=int(os.getenv('PORT','8766')),threads=12)

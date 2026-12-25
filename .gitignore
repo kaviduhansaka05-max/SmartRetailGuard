@@ -1,0 +1,55 @@
+.env
+*.db*
+.venv/
+__pycache__/
+
+# SmartRetailGuard security exclusions
+.env
+.env.*
+!.env.example
+
+# Python environments
+.venv/
+.web-runtime/
+venv/
+__pycache__/
+*.pyc
+
+# Private CCTV data
+private_evidence/
+footage_jobs/
+diagnostics/
+*.mp4
+*.avi
+*.mkv
+*.mov
+
+# AI models
+models/
+*.pt
+*.pth
+*.onnx
+*.weights
+*.safetensors
+
+# Local configurations
+local_ai.json
+camera_analysis.json
+sample.json
+
+# Backups and archives
+backup*/
+*.backup*
+*.zip
+
+# Credentials and logs
+*.pem
+*.key
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Local dependencies
+third_party/
+

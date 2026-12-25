@@ -1,0 +1,2 @@
+-r web_only.txt
+Pillow>=11.2.1
