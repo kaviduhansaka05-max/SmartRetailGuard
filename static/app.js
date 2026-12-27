@@ -6,7 +6,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
 const paths=['M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z','M3 5h18v12H3z M8 21h8 M12 17v4','M12 3L2 20h20z M12 9v4 M12 16v1','M3 3v18h18 M8 16V9 M13 16V5 M18 16v-4','M2 6h14v12H2z M16 10l6-4v12l-6-4','M5 2h10l4 4v16H5z M9 11h6 M9 16h6','M4 6h16 M4 12h16 M4 18h16 M8 4v4 M16 10v4 M10 16v4','M4 17h16l-2-4V9a6 6 0 0 0-12 0v4z M10 20q2 3 4 0','M12 2l9 4v6q0 6-9 10Q3 18 3 12V6z M8 12l3 3 5-6']
 const icon=i=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="'+paths[i]+'"/></svg>'
 const brand='<div class="brand"><span class="mark">'+icon(8)+'</span><span>Smart<b>Retail</b>Guard</span></div>'
-const pages=['Dashboard','Live monitoring','Alerts & incidents','Analytics','Cameras & zones','Reports','Settings']
+const pages=['Dashboard','Live monitoring','Alerts & incidents','Analytics','Cameras & zones','Reports','Settings','Video tests']
 let sent=new Set(),data,page=0,cam='',filter='All',search='',since='',until='',timer,busy=false
 const button=(a,t,c='')=>`<button class="${c}" data-a="${esc(a)}">${t}</button>`
 const options=(xs,v)=>xs.map(x=>`<option ${x===v?'selected':''}>${esc(x)}</option>`).join('')
@@ -56,7 +56,7 @@ function reviewText(e){
 function eventList(es){return es.map(e=>{
  const reasons=alertReasons(e), title=alertTitle(e)
  const sub=theftAlert(e)?['An item may have been hidden in a bag, pocket or clothing.','Urgent — Review CCTV footage']:[alertScore(e),...reasons].filter(Boolean)
- return button('event:'+e.id,`<span class="tile ${e.kind==='Cashier'||e.risk==='Urgent'||theftAlert(e)?'pink':''}">${icon(e.kind==='Cashier'?2:8)}</span><span>${esc(title)}${sub.map(t=>'<small style="display:block;color:#314968;margin:4px 0">'+esc(t)+'</small>').join('')}<small>${esc(e.source)} · ${esc(e.kind)} · ${date(e.created)}</small></span><span class="pill ${e.status==='New'?'pink':'green'}">${esc(e.status)}</span>`,'event')
+ return button('event:'+e.id,`<span class="tile ${e.kind==='Cashier'||e.risk==='Urgent'||theftAlert(e)?'pink':''}">${icon(e.kind==='Cashier'?2:8)}</span><span>${esc(title)}${sub.map(t=>'<small style="display:block;color:#314968;margin:4px 0">'+esc(t)+'</small>').join('')}<small>${/^(Upload:|.*\.(mp4|avi|mov|mkv|webm|m4v))$/i.test(e.source)||/^Upload:/i.test(e.source)?'Recorded footage':esc(e.source)} · ${esc(e.kind)} · ${date(e.created)}</small></span><span class="pill ${e.status==='New'?'pink':'green'}">${esc(e.status)}</span>`,'event')
 }).join('')||'<p>No matching incidents.</p>'}
 function chart(es){
  let end=new Date((until||day(Date.now()/1000))+'T00:00:00Z').getTime()
@@ -94,17 +94,19 @@ function render(){
  const recent='<section class=card><div class=spread><h2>Recent alerts</h2>'+button('go:2','View all →','link')+'</div>'+eventList(es.slice(0,4))+button('import','Import detector report','link')+'</section>'
  const summary='<section class=card><h2>Review progress</h2>'+['New','Reviewing','Resolved','Dismissed'].map(s=>'<div class=spread><p>'+s+'</p><b>'+es.filter(x=>x.status===s).length+'</b></div>').join('')+'</section>'
  let body=''
- if(page===0)body=metrics(es)+'<div class=grid>'+preview(active)+recent+chart(es)+summary+'</div>'
+ if(page===0)body=(data.hosted?'<div class="row"><button class="primary" data-vt-create>Upload video for testing</button>'+button('go:7','View test results')+'</div>':'')+metrics(es)+'<div class=grid>'+preview(active)+recent+chart(es)+summary+'</div>'
  if(page===1)body='<div class=grid>'+(cs.map(preview).join('')||preview())+'</div>'
  if(page===2||page===5){
  const rows=filtered()
  body=`<section class=card><div class="row actions"><select id=filter>${options(['All','New','Reviewing','Resolved','Dismissed','Cashier','Shop floor','Priority','Urgent','High','Review'],filter)}</select><label>From <input type=date id=since value="${since}"></label><label>To <input type=date id=until value="${until}"></label>${button('reset','Reset')}${page===5?button('csv','Export CSV')+button('print','Print / PDF'):button('import','Import report','primary')}</div><p>${rows.length} results · Received time in Sri Lanka · Latest 2,000 events</p>${page===5?metrics(rows):''}${eventList(rows)}</section>`
  }
- if(page===3)body=analyticsPage()
+ if(page===3)body=(data.hosted?'<div class="row"><button class="primary" data-vt-create>Upload video for testing</button>'+button('go:7','View test analytics')+'</div>':'')+analyticsPage()
+ if(page===7)body=data.hosted?'<section class="card"><div class="spread"><div><h2>Recorded-video testing</h2><p>Test results stay separate from live incidents and shop statistics.</p></div><button class="primary" data-vt-create>Upload video for testing</button></div></section><div id="video-test-list">Loading tests…</div>':'<section class="card"><p>Open your hosted SmartRetailGuard dashboard to start a phone-notification video test.</p></section>'
  if(page===4)body='<div class=grid>'+cs.map(preview).join('')+'</div>'+button('connect','+ Connect camera','primary')
  if(page===6)body=`<div class=grid><form class=card id=settings><h2>Store & notifications</h2>${field('Store name','store',data.store)}<p>${esc(data.email)} · ${data.db}</p><label><input type=checkbox name=notify ${data.notify?'checked':''}> Notify me about new alerts</label><p>${data.hosted?'Enable mobile Web Push in the next panel.':'Browser notifications require permission and an open dashboard.'} Email delivery ${data.mail?'configured':data.email_verified?'requires SMTP setup':'is disabled until email verification is available'}.</p><div class=row><button class=primary>Save settings</button>${data.hosted?'':button('allow','Enable browser alerts')}</div></form>${data.hosted?mobilePushCard():''}<section class=card><h2>Camera connections</h2><p>Pair a shop computer, download the connector or set up a legacy DVR.</p>${button('connect','Connect camera','primary')}<hr><h2>Device access</h2><p>${data.paired?'Replacing the token disconnects existing devices.':'Create a private token for the shop connector and report uploader.'}</p>${button('token',data.paired?'Replace token':'Create token')}</section><section class=card><h2>Detection reports</h2><p>Import cashier_report.json or FINAL_SUMMARY.json. The connector download includes Report Sync for automatic uploads.</p>${button('import','Import JSON')}</section></div>`
  root.innerHTML=`<aside>${brand}<nav>${pages.map((x,i)=>button('go:'+i,icon(i)+x,page===i?'current':'')).join('')}</nav><div class=shop>${esc(data.store)}<br><small>Asia / Colombo</small></div></aside><main><header><input id=search placeholder="Search incidents and sources…" value="${esc(search)}"><div class=row>${button('new',icon(7)+es.filter(x=>x.status==='New').length)}<span class=avatar>${esc(data.email[0].toUpperCase())}</span>${button('logout','Sign out')}</div></header><article><div class=spread><div><h1>${pages[page]}</h1><p>${page===2?'Review each cue before drawing conclusions.':esc(data.store)}</p></div>${page<2?button('connect','+ Connect camera','primary'):''}</div><br>${body}</article></main>`
  window.SRGPush?.onRender()
+ window.SRGVideoTests?.refresh(true)
 }
 function show(title,html){modal.innerHTML='<div class=spread><h2>'+title+'</h2>'+button('close','Close','link')+'</div>'+html;if(!modal.open)modal.showModal()}
 function freshSetup(mode){
@@ -165,7 +167,7 @@ document.addEventListener('click',async e=>{
  if(a==='go'||a==='new'||a==='reset'){reset();if(a==='go')page=+id;if(a==='new'){page=2;filter='New'}render();return}
  if(a==='event'){
  const x=data.events.find(x=>x.id===id)
- show('Review incident',`<form id=review>${!data.hosted&&/^[0-9a-f]{32}$/.test(id)?'<img style="width:100%;border-radius:8px" alt="Review snapshot" src="/evidence/'+id+'">':''}<input type=hidden name=id value="${id}"><h2>${esc(alertTitle(x))}</h2><small>${date(x.created)} · ${esc(x.source)} · ${x.risk}</small>${reviewText(x)}<label>Decision<select name=status>${options(['New','Reviewing','Resolved','Dismissed'],x.status)}</select></label><label>Review notes<textarea rows=4 name=notes>${esc(x.notes)}</textarea></label><button class=primary>Save review</button></form>`)
+ show('Review incident',`<form id=review>${!data.hosted&&/^[0-9a-f]{32}$/.test(id)?'<img style="width:100%;border-radius:8px" alt="Review snapshot" src="/evidence/'+id+'">':''}<input type=hidden name=id value="${id}"><h2>${esc(alertTitle(x))}</h2><small>${date(x.created)} · ${/^Upload:/i.test(x.source)||/\.(mp4|avi|mov|mkv|webm|m4v)$/i.test(x.source)?'Recorded footage':esc(x.source)} · ${esc(x.risk)}</small>${reviewText(x)}<label>Decision<select name=status>${options(['New','Reviewing','Resolved','Dismissed'],x.status)}</select></label><label>Review notes<textarea rows=4 name=notes>${esc(x.notes)}</textarea></label><button class=primary>Save review</button></form>`)
  }
  if(a==='connect'){showCameraSetup();return}
  if(a==='hik'||a==='legacy'){
@@ -225,7 +227,7 @@ async function sync(force=false){
      const e=fresh.find(theftAlert)||fresh.find(x=>x.risk==='Urgent')||fresh.find(x=>x.risk==='High')||fresh[0]
      const why=theftAlert(e)?'Review the footage now':[alertScore(e),...alertReasons(e)].filter(Boolean).join(' · ')
       const title=alertTitle(e)
-     const message=title+' · '+e.source+(why?' · '+why:'')+(fresh.length>1?' (+'+(fresh.length-1)+' more)':'')
+     const message=title+' · '+(/^Upload:/i.test(e.source)||/\.(mp4|avi|mov|mkv|webm|m4v)$/i.test(e.source)?'Recorded footage':e.source)+(why?' · '+why:'')+(fresh.length>1?' (+'+(fresh.length-1)+' more)':'')
      toast(message)
      if(!next.hosted&&window.Notification?.permission==='granted')try{new Notification(title,{body:message.slice(title.length+3),tag:e.id})}catch{}
      if(sent.size>4000)sent=new Set(next.events.map(x=>x.id))
@@ -240,8 +242,8 @@ async function sync(force=false){
  if(first){
    const q=new URLSearchParams(location.search),view=q.get('view'),event=q.get('event');
    if(view==='alerts'){page=2;if(/^[a-f0-9]{32,64}$/.test(event||'')&&next.events.some(x=>x.id===event))target=event;}
-   else if(view==='cameras')page=1;else if(view==='settings')page=6;
-   if(['alerts','cameras','settings'].includes(view))history.replaceState(null,'','/');
+   else if(view==='cameras')page=1;else if(view==='settings')page=6;else if(view==='video-tests')page=7;
+   if(['alerts','cameras','settings','video-tests'].includes(view))history.replaceState(null,'','/');
  }
  render();if(target)document.querySelector(`[data-a="event:${target}"]`)?.click();
  }

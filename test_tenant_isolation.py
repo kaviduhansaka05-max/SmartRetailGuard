@@ -25,7 +25,7 @@ def create_old_db(url):
 
 def copy_test_source(dest):
     dest.mkdir()
-    for name in ('app.py','tenant_schema.py','monitoring.py','vision.py','model_paths.py','rtc_server.py','push_notifications.py','schema.sql','test_tenant_isolation.py'):
+    for name in ('app.py','tenant_schema.py','monitoring.py','vision.py','model_paths.py','rtc_server.py','push_notifications.py','video_tests.py','schema.sql','test_tenant_isolation.py'):
         shutil.copy2(ROOT/name,dest/name)
     (dest/'detectors').mkdir()
     for f in (ROOT/'detectors').glob('*.py'):shutil.copy2(f,dest/'detectors'/f.name)

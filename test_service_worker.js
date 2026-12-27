@@ -25,6 +25,8 @@ async function dispatch(type, event) {
   assert.equal(notices[1].data.url,'/');
   await dispatch('push', {data:{json:()=>({url:'/?view=settings&event=bad'})}});
   assert.equal(notices[2].data.url,'/?view=settings');
+  await dispatch('push', {data:{json:()=>({url:'/?view=video-tests'})}});
+  assert.equal(notices[3].data.url,'/?view=video-tests');
   await dispatch('notificationclick', {notification:{close(){},data:{url:notices[0].data.url}}});
   assert.equal(opened[0],origin+notices[0].data.url);
   await dispatch('notificationclick', {notification:{close(){},data:{url:'https://other.example/'}}});

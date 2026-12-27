@@ -8,6 +8,7 @@ from pathlib import Path
 from PIL import Image
 import monitoring
 import push_notifications as mobile_push
+import video_tests
 from vision import owner_view
 import os,time,json,re,io,hashlib,secrets,threading,smtplib,ssl,base64,binascii
 from email.message import EmailMessage
@@ -48,6 +49,7 @@ with db.begin() as c:
         run(c,"insert into srg_store(id,store,email,password_hash,token_hash,notify) values(1,'My shop',:e,:p,'',1)",e=os.environ['OWNER_EMAIL'].lower(),p=generate_password_hash(p))
     upgrade(c, pg)
     mobile_push.upgrade_push(c, pg)
+    video_tests.upgrade(c, pg)
 push_config=mobile_push.configure(hosted)
 frames={}
 attempts=deque(maxlen=64)
@@ -61,6 +63,7 @@ def valid(v): return isinstance(v,str) and bool(re.fullmatch('[A-Za-z0-9_-]{1,64
 @app.before_request
 def guard():
     if not hosted and req.host.split(':')[0] not in ('127.0.0.1','localhost'): abort(403)
+    if req.endpoint=='video_test_worker':return
     if req.endpoint in ('register','ingest','ingest_batch','push','rtc_poll','rtc_answer_post','rtc_stop'):
         a=req.headers.get('Authorization','')
         if not a.startswith('Bearer ') or len(a)>256:abort(401)
@@ -290,6 +293,7 @@ def rtc_registered():
         return registered_ids(c)
 install_rtc(app, hosted, rtc_registered)
 mobile_push.install(app,db,hosted,push_config)
+video_tests.install(app,db,hosted)
 if __name__=='__main__':
     import webbrowser,waitress
     if hosted:mobile_push.start_worker(db,push_config,frames)

@@ -13,7 +13,7 @@ function destination(value){
     const u=new URL(value||'/',self.location.origin);
     if(u.origin!==self.location.origin||u.pathname!=='/')return '/';
     const view=u.searchParams.get('view');
-    if(!['alerts','cameras','settings'].includes(view))return '/';
+    if(!['alerts','cameras','settings','video-tests'].includes(view))return '/';
     let path='/?view='+view;
     const id=u.searchParams.get('event');
     if(view==='alerts'&&/^[a-f0-9]{32,64}$/.test(id||''))path+='&event='+id;
