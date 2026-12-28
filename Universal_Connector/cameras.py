@@ -1,0 +1,201 @@
+"""Direct video source adapters. Credentials remain in RAM and are never logged."""
+from dataclasses import dataclass,field
+from urllib.parse import quote,urlsplit,urlunsplit
+import hashlib
+import time
+import threading
+from discovery import local_ip
+from onvif_media import discover_profiles,group_profiles,LoginRejected
+from rtc_connector import LatestGrid
+
+TEMPLATES = {
+ 'Hikvision / HiLook':lambda n,s:f'/Streaming/Channels/{n}{1 if s=="Main stream" else 2:02d}',
+ 'Dahua / compatible':lambda n,s:f'/cam/realmonitor?channel={n}&subtype={0 if s=="Main stream" else 1}',
+ 'RaySharp RTSP (where available)':lambda n,s:f'/rtsp/streaming?channel={n:02d}&subtype={0 if s=="Main stream" else 1}',
+ 'Generic IP camera':lambda n,s:f'/{"stream1" if s=="Main stream" else "stream2"}',
+}
+AUTO_TEMPLATES=['Hikvision / HiLook','Dahua / compatible','RaySharp RTSP (where available)','Generic IP camera']
+MODES=['Automatic','ONVIF','Hikvision / HiLook','Dahua / compatible','RaySharp RTSP (where available)','Generic IP camera','DVR-IP / XMEye (optional engine)','Custom RTSP URL']
+
+def authenticated_uri(host, port, path, user, password, scheme='rtsp'):
+    host=local_ip(host)
+    if not 1<=int(port)<=65535:raise ValueError('Invalid port')
+    auth=quote(user,safe='')+':'+quote(password,safe='')+'@' if user else ''
+    if not path.startswith('/'):path='/'+path
+    return f'{scheme}://{auth}{host}:{int(port)}{path}'
+
+def add_credentials(uri,host,user,password):
+    p=urlsplit(uri)
+    if p.scheme not in ('rtsp','rtsps') or p.hostname!=host or p.username or p.password:
+        raise ValueError('Stream must be on the selected DVR. Enter credentials in the login fields.')
+    auth=quote(user,safe='')+':'+quote(password,safe='')+'@' if user else ''
+    return urlunsplit((p.scheme,auth+p.netloc,p.path,p.query,''))
+
+def camera_id(host,key):
+    # Stable for the same DVR IP and channel/profile source, per website tenant.
+    return 'srg-'+host.replace('.','-')+'-'+hashlib.sha256(str(key).encode()).hexdigest()[:12]
+
+@dataclass
+class Camera:
+    id:str
+    name:str
+    detail:str
+    streams:dict=field(repr=False)
+    quality:str='Sub stream'
+    enabled:bool=True
+    buffer:LatestGrid=field(default_factory=LatestGrid,repr=False)
+    worker:object=field(default=None,repr=False)
+    status:str='Waiting for video'
+    sent:int=0
+    relay_status:str=''
+    def stop(self):
+        if self.worker:self.worker.stop.set()
+    def start(self):
+        self.stop()
+        self.buffer=LatestGrid()
+        self.worker=Reader(self.streams[self.quality],self.buffer,self)
+        self.worker.start()
+
+def decode(uri):
+    """PyAV/FFmpeg direct network decoder with finite I/O waits."""
+    import av
+    # Silence FFmpeg logs that may contain a URI with credentials.
+    container=av.open(uri,mode='r',timeout=(5.0,5.0),options={'rtsp_transport':'tcp'})
+    try:
+        stream=container.streams.video[0]
+        stream.thread_type='AUTO'
+        for frame in container.decode(stream):
+            if frame.width>=16 and frame.height>=16:yield frame
+    finally:container.close()
+
+def is_auth_error(e):
+    # FFmpeg may use dedicated error classes or a textual 401/403.
+    text=str(e).lower()
+    return any(x in text for x in ('401','403','unauthorized','forbidden','authentication failed'))
+
+def probe(uri,stop,decoder=decode):
+    if stop.is_set():return False
+    gen=decoder(uri)
+    try:
+        for _ in gen:
+            return not stop.is_set()
+        return False
+    except Exception as e:
+        if is_auth_error(e):raise LoginRejected('Camera authentication rejected. Check credentials and live-view permission.') from None
+        return False
+    finally:
+        gen.close()
+
+class Reader(threading.Thread):
+    def __init__(self,uri,buffer,camera,decoder=decode):
+        super().__init__(daemon=True)
+        self.uri=uri;self.buffer=buffer;self.camera=camera;self.decoder=decoder;self.stop=threading.Event()
+    def status(self,msg):
+        if not self.stop.is_set():self.camera.status=msg
+    def run(self):
+        retry=1
+        while not self.stop.is_set():
+            gen=None
+            try:
+                self.status('Connecting')
+                gen=self.decoder(self.uri)
+                last=0
+                for frame in gen:
+                    if self.stop.is_set():break
+                    now=time.monotonic()
+                    if now-last<1/15:continue
+                    img=frame.to_image().convert('RGB')
+                    # Native quality is negotiated at the recorder; cap in-memory/relay frame size.
+                    img.thumbnail((1920,1080));self.buffer.publish(img)
+                    last=now;retry=1;self.status('Live')
+                if not self.stop.is_set():self.status('Stream ended · reconnecting')
+            except Exception as e:
+                if is_auth_error(e):
+                    self.status('Authentication rejected · reconnect manually');return
+                self.status('Connection interrupted · reconnecting')
+            finally:
+                if gen is not None:gen.close()
+            if self.stop.wait(retry):break
+            retry=min(20,retry*2)
+
+def get_cameras(host,port,mode,user,password,quality,limit,stop,report, *,
+                onvif_url=None,custom_uri=None,bridge=None,probe_fn=probe,profile_fn=discover_profiles):
+    host=local_ip(host);port=int(port)
+    if not 1<=port<=65535:raise ValueError('Port must be between 1 and 65535.')
+    if not 1<=limit<=256:raise ValueError('Channel scan range must be 1–256.')
+    if not user.strip():raise ValueError('Enter your authorized DVR username.')
+    out=[]
+    def make(key,name,detail,streams,verify=True):
+        if stop.is_set():return None
+        chosen=quality if quality in streams else next(iter(streams))
+        if verify:
+            if not probe_fn(streams[chosen],stop):
+                # Do not silently label the wrong quality. Try alternative once.
+                other=next((k for k in streams if k!=chosen),None)
+                if other is None or not probe_fn(streams[other],stop):return None
+                chosen=other
+        cam=Camera(camera_id(host,key),name,detail,streams,chosen)
+        return cam
+    if mode in ('Automatic','ONVIF') and (onvif_url or mode=='ONVIF' or port in (80,443,8080,8899,85)):
+        endpoint=onvif_url or f'{"https" if port==443 else "http"}://{host}:{port}/onvif/device_service'
+        report('Reading ONVIF video profiles…')
+        try:
+            profiles=profile_fn(endpoint,host,user,password,stop,report)
+            for source,name,streams in group_profiles(profiles):
+                if stop.is_set():break
+                resolved={k:add_credentials(v,host,user,password) for k,v in streams.items()}
+                # Profiles may belong to disabled cameras; only enable after a real frame.
+                c=make(source,name,'ONVIF',resolved,verify=False)
+                if c:out.append(c)
+            if out or mode=='ONVIF':return out
+        except LoginRejected:raise
+        except Exception:
+            if mode=='ONVIF':raise RuntimeError('No usable ONVIF Media 1 profiles. Check ONVIF is enabled, the port and camera permissions.') from None
+    if stop.is_set():return out
+    if mode=='Custom RTSP URL':
+        if not custom_uri:raise ValueError('Provide an RTSP URL (no credentials in URL).')
+        c=make('custom:'+urlsplit(custom_uri).path+'?'+urlsplit(custom_uri).query,'Custom camera','Custom RTSP', {quality:add_credentials(custom_uri,host,user,password)})
+        return [c] if c else []
+    if mode=='DVR-IP / XMEye (optional engine)' or (mode=='Automatic' and port==34567):
+        if not bridge or not bridge.installed:raise RuntimeError('DVR-IP detected. Install optional go2rtc.exe once as described in README.')
+        for n in range(1,limit+1):
+            if stop.is_set():break
+            report(f'Checking DVR-IP channel {n}/{limit}…')
+            def native(q):
+                url=authenticated_uri(host,port,f'/?channel={n-1}&subtype={0 if q=="Main stream" else 1}',user,password,'dvrip')
+                return bridge.register(url)
+            # Only test the selected stream first. Alternative stream starts on selection.
+            streams={quality:native(quality)}
+            c=make(n,f'Camera {n}','DVR-IP',streams)
+            if c:
+                other='Main stream' if quality=='Sub stream' else 'Sub stream'
+                c.streams[other]=native(other);out.append(c)
+        return out
+    if mode=='Automatic' and port in (9000,18004,8000,37777):
+        raise RuntimeError(f'Native client port {port} is reachable, but its DVR protocol is not confirmed/supported by this build. Use a verified RTSP/ONVIF port or an approved native-to-RTSP bridge. No NetViewer screen capture is used.')
+    if mode=='Automatic' and port in (80,443,8080,8899,85):
+        return [] # no RTSP guesses on web service after ONVIF fails
+    presets=AUTO_TEMPLATES if mode in ('Automatic','RTSP auto') else [mode]
+    if any(p not in TEMPLATES for p in presets):raise ValueError('Choose a supported connection method.')
+    def urls(preset,n):
+        return {q:authenticated_uri(host,port,TEMPLATES[preset](n,q),user,password) for q in ('Main stream','Sub stream')}
+    selected=None
+    # Test the first few channels to identify path format. Never assume port is a protocol.
+    for n in range(1,min(limit,3)+1):
+        for preset in presets:
+            if stop.is_set():return out
+            report(f'Checking {preset} · channel {n}…')
+            streams=urls(preset,n)
+            c=make(n,f'Camera {n}',preset,streams)
+            if c:
+                selected=preset;out.append(c);break
+        if selected:break
+    if not selected:return out
+    if selected=='Generic IP camera':return out # template doesn't address multiple channels
+    for n in range(1,limit+1):
+        if stop.is_set():break
+        if any(c.id==camera_id(host,n) for c in out):continue
+        report(f'Checking {selected} · channel {n}/{limit}…')
+        c=make(n,f'Camera {n}',selected,urls(selected,n))
+        if c:out.append(c)
+    return out

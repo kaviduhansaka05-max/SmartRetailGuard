@@ -1,0 +1,117 @@
+"""Preserve the uploaded application's authenticated ingest and WebRTC API."""
+import base64
+import http.client
+import io
+import json
+import re
+import threading
+import time
+from urllib.parse import urlsplit
+from rtc_connector import relay
+
+MAX_BATCH=16
+MAX_BODY=5_500_000
+class HttpStatus(Exception):
+    def __init__(self,status):
+        self.status=status
+        super().__init__(f'HTTP {status}')
+
+def website_host(raw):
+    raw=raw.strip().rstrip('/')
+    if raw in ('127.0.0.1:8766','http://127.0.0.1:8766'):return '127.0.0.1:8766'
+    p=urlsplit(raw if '://' in raw else 'https://'+raw)
+    if p.scheme!='https' or not p.hostname or p.username or p.password or p.path not in ('','/') or p.query or p.fragment or not re.fullmatch(r'[A-Za-z0-9.-]+',p.hostname):
+        raise ValueError('Enter your trusted HTTPS website hostname (no path).')
+    if p.port not in (None,443):raise ValueError('Use the HTTPS website on port 443.')
+    return p.hostname
+
+def post(host,token,path,data):
+    body=json.dumps(data,separators=(',',':')).encode()
+    conn=(http.client.HTTPConnection if host=='127.0.0.1:8766' else http.client.HTTPSConnection)(host,timeout=8)
+    try:
+        conn.request('POST',path,body,{'Content-Type':'application/json','Authorization':'Bearer '+token})
+        r=conn.getresponse()
+        r.read(65536)
+        if not 200<=r.status<300:raise HttpStatus(r.status)
+    finally:conn.close()
+
+def batches(frames):
+    # Server caps both 16 frames/request and 6 MB body.
+    out={};size=20
+    for ident, enc in frames.items():
+        est=len(ident)+len(enc)+8
+        if out and (len(out)>=MAX_BATCH or size+est>MAX_BODY):
+            yield out;out={};size=20
+        out[ident]=enc;size+=est
+    if out:yield out
+
+def encode(image):
+    img=image.copy().convert('RGB')
+    img.thumbnail((1280,720))
+    f=io.BytesIO();img.save(f,'JPEG',quality=78)
+    return base64.b64encode(f.getvalue()).decode('ascii')
+
+class Share:
+    def __init__(self,host,token,sources,report,post_fn=post,relay_fn=relay):
+        self.host=website_host(host);self.token=token;self.sources=dict(sources)
+        self.report=report;self.post=post_fn;self.relay=relay_fn
+        self.stop=threading.Event();self.thread=None;self.rtc=[]
+    def start(self):
+        self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
+    def start_rtc(self):
+        ids=list(self.sources)
+        for k in range(0,len(ids),MAX_BATCH):
+            group={i:self.sources[i].buffer for i in ids[k:k+MAX_BATCH]}
+            t=threading.Thread(target=self.relay,args=(self.host,self.token,group,self.stop,self.report),daemon=True)
+            t.start();self.rtc.append(t)
+    def run(self):
+        registered=False;started_rtc=False;last={};delay=1
+        for s in self.sources.values():s.sent=0;s.relay_status='Registering'
+        try:
+            while not self.stop.is_set():
+                tick=time.monotonic()
+                try:
+                    if not registered:
+                        for ident,c in self.sources.items():
+                            if self.stop.is_set():return
+                            self.post(self.host,self.token,'/api/register',{'camera_id':ident,'display_name':c.name})
+                            c.relay_status='Registered'
+                        registered=True
+                        if not started_rtc:self.start_rtc();started_rtc=True
+                        self.report('Website authenticated. Streaming live camera frames.')
+                    frames={};stamps={}
+                    for ident,c in self.sources.items():
+                        im,stamp=c.buffer.read()
+                        if im is None or tick-stamp>3:
+                            c.relay_status='Waiting for live video';continue
+                        if last.get(ident)==stamp:continue
+                        frames[ident]=encode(im);stamps[ident]=stamp
+                    for batch in batches(frames):
+                        if self.stop.is_set():return
+                        self.post(self.host,self.token,'/api/ingest-batch',{'frames':batch})
+                        for ident in batch:
+                            last[ident]=stamps[ident]
+                            self.sources[ident].sent+=1;self.sources[ident].relay_status='Sharing'
+                    delay=1
+                    self.stop.wait(max(.02,.25-(time.monotonic()-tick)))
+                except HttpStatus as e:
+                    if e.status in (401,403):
+                        self.report('Website rejected device token. Generate/check token in the website and reconnect.')
+                        for c in self.sources.values():c.relay_status='Token rejected'
+                        return
+                    if e.status in (400,413):
+                        self.report(f'Website rejected video payload (HTTP {e.status}). Check server compatibility.')
+                        for c in self.sources.values():c.relay_status='Payload rejected'
+                        return
+                    registered=False
+                    for c in self.sources.values():c.relay_status=f'HTTP {e.status} · retrying'
+                    self.report('Website connection interrupted. Retrying automatically.')
+                    self.stop.wait(delay);delay=min(20,delay*2)
+                except Exception:
+                    registered=False
+                    for c in self.sources.values():c.relay_status='Network unavailable · retrying'
+                    self.report('Website connection interrupted. Retrying automatically.')
+                    self.stop.wait(delay);delay=min(20,delay*2)
+        finally:
+            self.stop.set()
+            self.token='' # release held token reference after sender finishes
