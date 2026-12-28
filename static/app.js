@@ -73,6 +73,24 @@ function preview(c){
  if(!c)return '<section class=card><h2>Camera preview</h2><div class=view><div>'+icon(4)+'<br>No camera connected</div></div>'+button('connect','+ Connect camera','primary')+'</section>'
  return `<section class=card><div class=spread><b>${esc(c.name)}</b><span class="pill ${c.online?'green':''}" data-rate="${esc(c.id)}">${c.online?'● Live':'Offline'}</span></div><div class=view>${c.online?'<img alt="Camera preview" data-cam="'+c.id+'" src="/frame/'+c.id+'?v='+c.ts+'">':'Waiting for the shop connector'}</div><div class=spread><small>${esc(c.zone||'No zone')} · ${esc(c.id)}</small>${button('edit:'+c.id,'Edit camera','link')}</div><p data-ai="${c.id}">${esc(aiText(c))}</p>${data.hosted?'':`<button type=button data-tune="${c.id}">Camera analysis</button>`}</section>`
 }
+// Live monitoring uses the receiver's actual currently-online camera inventory.
+const mobileLiveLayout=window.matchMedia('(max-width: 800px)');
+let liveCam='';
+function liveMonitoring(cameras){
+ const active=cameras.filter(c=>c.online);
+ if(!active.length)return `<section class="card live-empty"><span class="live-empty-icon">${icon(4)}</span><h2>No cameras connected</h2><p>Start sharing cameras from your shop connector. Detected feeds appear here automatically.</p>${button('go:4','Manage cameras','link')}</section>`;
+ if(!active.some(c=>c.id===liveCam))liveCam=active[0].id;
+ const count=active.length;
+ const summary=`<div class="live-summary"><span class="live-dot"></span><strong>${count} connected camera${count===1?'':'s'}</strong></div>`;
+ if(!mobileLiveLayout.matches){
+   const columns=count===1?1:count===2?2:count<=6?3:4;
+   return summary+`<div class="live-grid live-grid-${columns}">${active.map(preview).join('')}</div>`;
+ }
+ const selected=active.find(c=>c.id===liveCam);
+ const tiles=count>1?`<section class="live-selector" aria-label="Choose camera"><h2>Switch camera</h2><div class="live-tiles">${active.map(c=>`<button type="button" class="live-tile ${c.id===liveCam?'is-selected':''}" data-a="focus-camera:${esc(c.id)}" aria-pressed="${c.id===liveCam}"><span class="live-thumb">${icon(4)}<img data-thumb="${esc(c.id)}" alt="" decoding="async"></span><span class="live-tile-info"><span class="live-tile-name">${esc(c.name)}</span><small>${c.id===liveCam?'Viewing now':esc(c.zone||'Live')}</small></span><span class="live-tile-indicator" aria-hidden="true">${c.id===liveCam?'✓':'›'}</span></button>`).join('')}</div></section>`:'';
+ return summary+`<div class="live-focus" id="live-focus">${preview(selected)}</div>`+tiles;
+}
+mobileLiveLayout.addEventListener('change',()=>{if(data?.store&&page===1)render()});
 function metrics(es){return '<div class=metrics>'+[[4,'Online cameras',data.cams.filter(c=>c.online).length+'/'+data.cams.length],[2,'Open reviews',es.filter(x=>['New','Reviewing'].includes(x.status)).length],[8,'Shop floor',es.filter(x=>x.kind==='Shop floor').length],[5,'Cashier',es.filter(x=>x.kind==='Cashier').length]].map(([i,t,n])=>`<section class=card><span class=tile>${icon(i)}</span><div><small>${t}</small><strong>${n}</strong></div></section>`).join('')+'</div>'}
 function filtered(){return data.events.filter(x=>(!since||day(x.created)>=since)&&(!until||day(x.created)<=until)&&(['All',x.kind,x.status,x.risk].includes(filter))&&[...Object.values(x),alertTitle(x),alertDetails(x)].join(' ').toLowerCase().includes(search.toLowerCase()))}
 let analyticsReport=null;
@@ -95,7 +113,7 @@ function render(){
  const summary='<section class=card><h2>Review progress</h2>'+['New','Reviewing','Resolved','Dismissed'].map(s=>'<div class=spread><p>'+s+'</p><b>'+es.filter(x=>x.status===s).length+'</b></div>').join('')+'</section>'
  let body=''
  if(page===0)body=(data.hosted?'<div class="row"><button class="primary" data-vt-create>Upload video for testing</button>'+button('go:7','View test results')+'</div>':'')+metrics(es)+'<div class=grid>'+preview(active)+recent+chart(es)+summary+'</div>'
- if(page===1)body='<div class=grid>'+(cs.map(preview).join('')||preview())+'</div>'
+ if(page===1)body=liveMonitoring(cs)
  if(page===2||page===5){
  const rows=filtered()
  body=`<section class=card><div class="row actions"><select id=filter>${options(['All','New','Reviewing','Resolved','Dismissed','Cashier','Shop floor','Priority','Urgent','High','Review'],filter)}</select><label>From <input type=date id=since value="${since}"></label><label>To <input type=date id=until value="${until}"></label>${button('reset','Reset')}${page===5?button('csv','Export CSV')+button('print','Print / PDF'):button('import','Import report','primary')}</div><p>${rows.length} results · Received time in Sri Lanka · Latest 2,000 events</p>${page===5?metrics(rows):''}${eventList(rows)}</section>`
@@ -168,6 +186,12 @@ document.addEventListener('click',async e=>{
  if(a==='event'){
  const x=data.events.find(x=>x.id===id)
  show('Review incident',`<form id=review>${!data.hosted&&/^[0-9a-f]{32}$/.test(id)?'<img style="width:100%;border-radius:8px" alt="Review snapshot" src="/evidence/'+id+'">':''}<input type=hidden name=id value="${id}"><h2>${esc(alertTitle(x))}</h2><small>${date(x.created)} · ${/^Upload:/i.test(x.source)||/\.(mp4|avi|mov|mkv|webm|m4v)$/i.test(x.source)?'Recorded footage':esc(x.source)} · ${esc(x.risk)}</small>${reviewText(x)}<label>Decision<select name=status>${options(['New','Reviewing','Resolved','Dismissed'],x.status)}</select></label><label>Review notes<textarea rows=4 name=notes>${esc(x.notes)}</textarea></label><button class=primary>Save review</button></form>`)
+ }
+ if(a==='focus-camera'){
+   if(page!==1||!data.cams.some(c=>c.id===id&&c.online))return;
+   if(liveCam!==id){liveCam=id;render();}
+   $('live-focus')?.scrollIntoView({block:'start',behavior:mobileLiveLayout.matches&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches?'smooth':'auto'});
+   return;
  }
  if(a==='connect'){showCameraSetup();return}
  if(a==='hik'||a==='legacy'){
@@ -255,18 +279,28 @@ async function sync(force=false){
 }
 modal.onclose=()=>{if(!modal.open)modal.innerHTML=''}
 // Smooth live transport v2: one request for all visible cameras.
-let batchBusy=false,batchFailure=0,nextBatchRetry=0,lastBatchStart=0;
+let batchBusy=false,batchFailure=0,nextBatchRetry=0,lastBatchStart=0,lastThumbBatch=0;
 const previewRates=new Map();
 async function refreshLivePreviews(){
  if(batchBusy||document.hidden||!data?.store||Date.now()<nextBatchRetry||Date.now()-lastBatchStart<(data.hosted?400:80))return
- const visible=[...document.querySelectorAll('img[data-cam]')].filter(im=>{
-  if(im.dataset.rtc==='1')return false
-  const box=im.getBoundingClientRect()
-  return box.bottom>0&&box.top<window.innerHeight&&box.right>0&&box.left<window.innerWidth
- }).slice(0,16)
- if(!visible.length)return
- const known=Object.fromEntries(visible.map(im=>[im.dataset.cam,im.dataset.seq||'']))
- batchBusy=true;lastBatchStart=Date.now()
+ const now=Date.now();
+ const isVisible=im=>{
+  const box=im.getBoundingClientRect();
+  return box.bottom>0&&box.top<window.innerHeight&&box.right>0&&box.left<window.innerWidth;
+ };
+ const primary=[...document.querySelectorAll('img[data-cam]')].filter(im=>im.dataset.rtc!=='1'&&isVisible(im)).slice(0,16);
+ // Thumbnail tiles are snapshots, not extra WebRTC peers. Request them at most every 3s.
+ const thumbs=now-lastThumbBatch>=3000?[...document.querySelectorAll('img[data-thumb]')].filter(isVisible).slice(0,16):[];
+ const visible=[...primary,...thumbs];
+ const known=Object.create(null);
+ for(const im of visible){
+   const id=im.dataset.cam||im.dataset.thumb,seq=im.dataset.seq||'';
+   if(Object.keys(known).length>=16&&!(id in known))continue;
+   if(id in known&&known[id]!==seq)known[id]='';else known[id]=seq;
+ }
+ if(!Object.keys(known).length)return;
+ if(thumbs.length)lastThumbBatch=now;
+ batchBusy=true;lastBatchStart=now
  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),data.hosted?6000:2500)
  try{
   const response=await fetch('/preview-batch',{method:'POST',headers:{'Content-Type':'application/json','X-SRG':'1'},body:JSON.stringify({known}),signal:controller.signal})
@@ -277,7 +311,11 @@ async function refreshLivePreviews(){
   const now=Date.now()
   for(const im of visible){
    if(!im.isConnected||im.dataset.rtc==='1')continue
-   const id=im.dataset.cam,f=result.frames[id]
+   const id=im.dataset.cam||im.dataset.thumb,f=result.frames[id]
+   if(im.dataset.thumb){
+     if(f&&im.complete){im.dataset.seq=f.seq;im.src='data:image/jpeg;base64,'+f.jpeg;}
+     continue;
+   }
    let rate=previewRates.get(id)||{start:now,count:0}
    if(f&&im.complete){
     im.dataset.seq=f.seq
