@@ -143,7 +143,7 @@ def state():
         cams=[]
         for m in run(c,'select id,name,zone from srg_cameras where store_id=:s order by name',s=g.store_id).mappings():
             ts=frames.get(frame_key(m.id),(0,))[0]
-            cams.append(dict(m,analysis={'mode':'off','zones':{},'info':'Analysis on shop computer','warnings':[],'processed':0} if hosted else monitoring.camera_info(m.id),online=time.time()-ts<15,ts=ts))
+            cams.append(dict(m,analysis={'mode':'off','zones':{},'info':'Analysis on shop computer','warnings':[],'processed':0} if hosted else monitoring.camera_info(m.id),online=(time.time()-ts<15 or (hosted and rtc_available(g.store_id,m.id))),ts=ts))
         events=[owner_view(dict(x)) for x in run(c,'select id,kind,title,details,source,risk,created,status,notes from srg_events where store_id=:s order by created desc limit 2000',s=g.store_id).mappings()]
         return dict(hosted=hosted,store=r.store,email=r.email,notify=r.notify,db='PostgreSQL' if pg else 'Local SQLite',cams=cams,events=events,paired=bool(r.token_hash),email_verified=bool(r.email_verified),mail=bool(r.email_verified and os.getenv('SMTP_HOST')))
 @app.post('/manage')
@@ -291,7 +291,7 @@ from rtc_server import install as install_rtc
 def rtc_registered():
     with db.connect() as c:
         return registered_ids(c)
-install_rtc(app, hosted, rtc_registered)
+rtc_available=install_rtc(app, hosted, rtc_registered)
 mobile_push.install(app,db,hosted,push_config)
 video_tests.install(app,db,hosted)
 if __name__=='__main__':

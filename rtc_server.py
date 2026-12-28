@@ -1,5 +1,8 @@
-"""Authenticated, in-memory signaling for same-PC WebRTC. No video is stored here."""
+"""Authenticated, in-memory signaling for local and remote WebRTC. No video is stored here."""
 import os
+import base64
+import hashlib
+import hmac
 import secrets
 import threading
 import time
@@ -10,17 +13,27 @@ def install(app, hosted, registered):
     sessions, available = {}, {}
     def ice_servers():
         if not hosted:return []
-        servers=[dict(urls=os.getenv("STUN_URL", "stun:stun.l.google.com:19302"))]
-        if all(os.getenv(k) for k in ("TURN_URL", "TURN_USERNAME", "TURN_PASSWORD")):
-            servers.append(dict(urls=os.environ["TURN_URL"],username=os.environ["TURN_USERNAME"],credential=os.environ["TURN_PASSWORD"]))
+        stun = [u.strip() for u in os.getenv("STUN_URL", "stun:stun.l.google.com:19302").split(",") if u.strip().startswith("stun:")]
+        turn = [u.strip() for u in os.getenv("TURN_URL", "").split(",") if u.strip().startswith(("turn:", "turns:"))]
+        servers = [dict(urls=stun)] if stun else []
+        shared_secret = os.getenv("TURN_SHARED_SECRET")
+        if turn and shared_secret:
+            # TURN REST-style credentials; the shared secret never reaches a viewer.
+            username = f"{int(time.time())+7200}:srg-{g.store_id}"
+            password = base64.b64encode(hmac.new(shared_secret.encode(),username.encode(),hashlib.sha1).digest()).decode()
+            servers.append(dict(urls=turn,username=username,credential=password))
+        elif turn and all(os.getenv(k) for k in ("TURN_USERNAME", "TURN_PASSWORD")):
+            servers.append(dict(urls=turn,username=os.environ["TURN_USERNAME"],credential=os.environ["TURN_PASSWORD"]))
         return servers
+    def turn_configured(servers):
+        return any("username" in server for server in servers)
     def clean():
         now = time.monotonic()
         for i, s in list(sessions.items()):
             if s['expires'] < now:
                 del sessions[i]
-        for i, t in list(available.items()):
-            if t < now:
+        for i, (_, expiry) in list(available.items()):
+            if expiry < now:
                 del available[i]
     def body():
         obj = request.get_json(silent=True)
@@ -43,7 +56,8 @@ def install(app, hosted, registered):
         body()
         with lock:
             clean()
-            return {'available': sorted(i for shop,i in available if shop==g.store_id), 'iceServers': ice_servers()}
+            ice = ice_servers()
+            return {'available': sorted(i for shop,i in available if shop==g.store_id), 'iceServers': ice, 'turnConfigured':turn_configured(ice), 'hosted':hosted}
     @app.post('/rtc/offer')
     def rtc_offer():
         d = body()
@@ -59,7 +73,7 @@ def install(app, hosted, registered):
                 abort(429)
             sid = secrets.token_urlsafe(24)
             sessions[sid] = dict(shop=g.store_id,camera=camera, offer=offer, expires=time.monotonic()+60,
-                                 status='pending', connector=None)
+                                 status='pending', connector=None, claimed_at=0)
             return {'id': sid}
     @app.post('/rtc/answer')
     def rtc_answer():
@@ -96,16 +110,19 @@ def install(app, hosted, registered):
         with lock:
             clean()
             for i in allowed:
-                available[g.store_id,i] = time.monotonic()+5
+                available[g.store_id,i] = (connector,time.monotonic()+20)
             offers, active = [], []
             for sid, s in sessions.items():
                 if s['shop'] != g.store_id or s['camera'] not in allowed:
                     continue
-                if s['status'] == 'pending':
-                    s['status'], s['connector'] = 'claimed', connector
-                    offers.append({'id':sid, 'camera':s['camera'], 'sdp':s['offer']})
-                if s['connector'] == connector:
+                now=time.monotonic()
+                if s['status']=='pending' or (s['status']=='claimed' and s['connector']!=connector and now-s['claimed_at']>35):
+                    s['status'], s['connector'], s['claimed_at'] = 'claimed', connector, now
+                if s['connector'] == connector and s['status'] in ('claimed','answered'):
                     active.append(sid)
+                    # Redeliver a claimed offer until an answer is recorded. Sender deduplicates by id.
+                    if s['status']=='claimed':
+                        offers.append({'id':sid, 'camera':s['camera'], 'sdp':s['offer']})
             return {'offers':offers, 'active':active, 'iceServers':ice_servers()}
     @app.post('/api/rtc/answer')
     def rtc_answer_post():
@@ -117,7 +134,7 @@ def install(app, hosted, registered):
         with lock:
             clean()
             s = sessions.get(sid)
-            if not s or s['shop'] != g.store_id or s['connector'] != d.get('connector'):
+            if not s or s['shop'] != g.store_id or s['connector'] != d.get('connector') or s['status'] not in ('claimed','answered'):
                 abort(404)
             s['status'] = 'failed' if answer is None else 'answered'
             s['answer'] = answer
@@ -134,5 +151,12 @@ def install(app, hosted, registered):
                 if s['shop']==g.store_id and s['connector'] == connector:
                     del sessions[sid]
             for i in ids:
-                available.pop((g.store_id,i),None)
+                key=(g.store_id,i)
+                if available.get(key,(None,0))[0]==connector:available.pop(key,None)
         return {'ok':True}
+
+    def rtc_available(store_id,camera):
+        with lock:
+            clean()
+            return (store_id,camera) in available
+    return rtc_available
