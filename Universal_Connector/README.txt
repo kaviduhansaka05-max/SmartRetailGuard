@@ -1,6 +1,7 @@
-SMARTRETAILGUARD — UNIVERSAL DIRECT CONNECTOR (source update)
+SMARTRETAILGUARD — UNIVERSAL DIRECT CONNECTOR V4 (native field test)
 ===========================================================
 Use the same application for compatible CCTV devices on each shop LAN.
+This experimental V4 adds native transport to the prior universal connector.
 Original SmartRetailGuard-style interface; no copy of NetViewer or window
 capture. This is a separate replacement connector package, not a site update.
 
@@ -10,8 +11,8 @@ QUICK START ON WINDOWS
    The first run creates its own .venv and installs Python packages from PyPI.
    Internet access is needed for the first setup; no administrator is assumed.
 3. Connect the PC to the same authorized LAN as the recorder. Close the OLD
-   connector so it does not upload competing frames. NetViewer isn't needed for
-   any supported direct source.
+   connector so it does not upload competing frames. The NetViewer application need not be running for the tested native transport;
+   its exact compatible installed DLL is required for the 9000 adapter.
 4. Choose the correct Wi-Fi/Ethernet network (one adapter at a time). Click
    Find CCTV IP addresses. Confirm permission for the local subnet scan.
    Choose the discovered recorder IP from the dropdown; the connector checks
@@ -23,7 +24,7 @@ QUICK START ON WINDOWS
 5. Choose Auto or the appropriate connection method, preferred main/substream,
    enter a valid DVR username/password. Click Detect and connect cameras.
    ONVIF Media 1 advertises profiles/channels; fallback RTSP methods test
-   channels through the editable scan limit (default 16; max scan range 256).
+   channels through the editable scan limit (default 8; max scan range 256).
    Sparse channels are supported, direct detection takes longer for large
    limits, and Auto tests known stream paths. If channel 1–3 are all offline,
    select the brand preset or a specific custom RTSP URL as appropriate.
@@ -65,18 +66,24 @@ IMPLEMENTED COMPATIBILITY (hardware validation still required)
   local transport; use trusted private LAN only.
 - Optional DVR-IP/XMEye/Sofia native-to-RTSP engine for devices using that
   protocol (commonly 34567). See optional engine instructions below.
-- Hikvision port 8000/Dahua port 37777/NetViewer port 9000/legacy mobile
-  port 18004 can be detected as candidates, but vendor SDK decoding for
-  those native ports is NOT implemented. Port 9000 is shared by unrelated
-  proprietary protocols. A reachable port isn't enough to decode video.
-  This code is NOT a verified replacement for the specific older NetViewer
-  recorder that had only 9000 and 18004 open. Do not remove the working
-  fallback until direct compatibility is proven. If neither RTSP nor ONVIF
-  is available, a compatible authorized vendor SDK/bridge is needed.
-  A verified local or same-recorder RTSP bridge can be used with Custom RTSP
-  URL (select that bridge's private/loopback IP; enter its RTSP credentials).
-  No hardcoded authentication bypass, default password guessing, or capture
-  of NetViewer is included.
+- Experimental NetViewer-compatible native port 9000: requires the exact
+  RSNet.dll version 2.0.1.28 that passed the prior V2/V3 native connection
+  tests. The SDK is used from its existing installation, not redistributed.
+  The new worker copies bounded native frame payloads to the Python AVC
+  decoder over an authenticated localhost-only socket, instead of showing
+  the SDK renderer or capturing a window. Native H.264 payload layout has
+  been statically inspected, but actual images are not yet verified.
+  Select Legacy NetViewer-compatible (9000), set port 9000, start with channel
+  count 1 and Main stream. Confirm recognizable moving footage in the main
+  connector preview. Then disconnect, set channel count to the actual number
+  (e.g. 8) and connect. Configured channels are candidates until video is live;
+  each has an independent worker. Multiple SDK sessions and stream quality
+  still require hardware testing. No token is required for local preview.
+  If no camera displays, wait for the timeout status (about 32 seconds after
+  worker handshake); Copy discovery report and send its status, not secrets
+  or footage. If the payload format is different, it will not be fabricated.
+- Native 8000, 37777 and 18004 remain unsupported without a compatible adapter.
+  Port numbers do not establish compatibility by themselves.
 
 OPTIONAL DVR-IP ENGINE (one-time setup; not needed for RTSP/ONVIF)
 Open https://github.com/AlexxIT/go2rtc/releases/
@@ -118,10 +125,11 @@ AI alerts are not proof of theft and need human review.
 
 VALIDATION
 Run ".venv\Scripts\python.exe" -m unittest -v test_connector from this folder.
-21 offline regression tests passed in the build environment (including a
+23 offline regression tests passed in the build environment (including a
 real loopback HTTP request and an actual RTSP OPTIONS response from a
 local simulated endpoint; other protocol/media tests use fixtures/mocks).
-All Python files compile. Actual Windows GUI, PyAV decoder, ONVIF devices,
+All Python files compile. Actual Windows C# compilation, native SDK payload-to-image conversion,
+multiple native sessions, Windows GUI, PyAV decoder, ONVIF devices,
 DVR-IP engine and live Railway/WebRTC connection could not be tested here
 because these dependencies, hardware and a Windows desktop aren't available.
 Test one authorized camera in each supported protocol, then several on each

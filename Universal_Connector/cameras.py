@@ -7,6 +7,7 @@ import threading
 from discovery import local_ip
 from onvif_media import discover_profiles,group_profiles,LoginRejected
 from rtc_connector import LatestGrid
+from native_port9000 import NativeSource, decode_native, prepare as prepare_native
 
 TEMPLATES = {
  'Hikvision / HiLook':lambda n,s:f'/Streaming/Channels/{n}{1 if s=="Main stream" else 2:02d}',
@@ -15,7 +16,7 @@ TEMPLATES = {
  'Generic IP camera':lambda n,s:f'/{"stream1" if s=="Main stream" else "stream2"}',
 }
 AUTO_TEMPLATES=['Hikvision / HiLook','Dahua / compatible','RaySharp RTSP (where available)','Generic IP camera']
-MODES=['Automatic','ONVIF','Hikvision / HiLook','Dahua / compatible','RaySharp RTSP (where available)','Generic IP camera','DVR-IP / XMEye (optional engine)','Custom RTSP URL']
+MODES=['Automatic','ONVIF','Hikvision / HiLook','Dahua / compatible','RaySharp RTSP (where available)','Generic IP camera','DVR-IP / XMEye (optional engine)','Legacy NetViewer-compatible (9000)','Custom RTSP URL']
 
 def authenticated_uri(host, port, path, user, password, scheme='rtsp'):
     host=local_ip(host)
@@ -98,7 +99,7 @@ class Reader(threading.Thread):
             gen=None
             try:
                 self.status('Connecting')
-                gen=self.decoder(self.uri)
+                gen=decode_native(self.uri,self.stop) if isinstance(self.uri,NativeSource) else self.decoder(self.uri)
                 last=0
                 for frame in gen:
                     if self.stop.is_set():break
@@ -110,9 +111,13 @@ class Reader(threading.Thread):
                     last=now;retry=1;self.status('Live')
                 if not self.stop.is_set():self.status('Stream ended · reconnecting')
             except Exception as e:
-                if is_auth_error(e):
+                if isinstance(e,LoginRejected) or is_auth_error(e):
                     self.status('Authentication rejected · reconnect manually');return
-                self.status('Connection interrupted · reconnecting')
+                if isinstance(self.uri,NativeSource):
+                    msg=str(e)
+                    safe=msg if msg.startswith(('Native video timeout:','Native worker stopped (code ','Native worker did not connect.','Native worker disconnected.','Invalid native packet length.')) else 'Native video unavailable'
+                    self.status(safe+' · retrying')
+                else:self.status('Connection interrupted · reconnecting')
             finally:
                 if gen is not None:gen.close()
             if self.stop.wait(retry):break
@@ -171,7 +176,15 @@ def get_cameras(host,port,mode,user,password,quality,limit,stop,report, *,
                 other='Main stream' if quality=='Sub stream' else 'Sub stream'
                 c.streams[other]=native(other);out.append(c)
         return out
-    if mode=='Automatic' and port in (9000,18004,8000,37777):
+    if mode=='Legacy NetViewer-compatible (9000)' or (mode=='Automatic' and port==9000):
+        if port!=9000:raise ValueError('This legacy adapter is specific to port 9000.')
+        if limit>32:raise ValueError('Legacy native channel count must be 1–32.')
+        prepare_native()
+        report('Starting configured native camera channels; each must display a real decoded frame.')
+        return [Camera(camera_id(host,n),f'Camera {n}','Native RSNet / H.264',
+                       {q:NativeSource(host,n,int(q=='Sub stream'),user,password) for q in ('Main stream','Sub stream')},quality)
+                for n in range(1,limit+1) if not stop.is_set()]
+    if mode=='Automatic' and port in (18004,8000,37777):
         raise RuntimeError(f'Native client port {port} is reachable, but its DVR protocol is not confirmed/supported by this build. Use a verified RTSP/ONVIF port or an approved native-to-RTSP bridge. No NetViewer screen capture is used.')
     if mode=='Automatic' and port in (80,443,8080,8899,85):
         return [] # no RTSP guesses on web service after ONVIF fails

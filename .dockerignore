@@ -55,3 +55,6 @@ third_party/
 
 
 .git/
+
+# Website connector download
+!Connector.zip

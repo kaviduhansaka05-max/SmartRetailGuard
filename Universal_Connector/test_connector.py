@@ -57,7 +57,28 @@ class CameraTests(unittest.TestCase):
         self.assertEqual(len({c.id for c in cams}),3);self.assertNotIn('secret',repr(cams))
     def test_legacy_fail_closed(self):
         with self.assertRaisesRegex(RuntimeError,'not confirmed/supported'):
-            get_cameras('192.168.1.100',9000,'Automatic','admin','correct','Main stream',12,threading.Event(),lambda *_:None)
+            get_cameras('192.168.1.100',18004,'Automatic','admin','correct','Main stream',12,threading.Event(),lambda *_:None)
+    def test_native9000_configured_channels(self):
+        from native_port9000 import NativeSource
+        with patch('cameras.prepare_native'):
+            cams=get_cameras('192.168.1.100',9000,'Automatic','admin','secret','Main stream',3,threading.Event(),lambda *_:None)
+        self.assertEqual([c.name for c in cams],['Camera 1','Camera 2','Camera 3'])
+        self.assertTrue(all(isinstance(c.streams['Main stream'],NativeSource) for c in cams))
+        self.assertEqual(cams[2].streams['Sub stream'].channel,3)
+        self.assertEqual(cams[2].streams['Sub stream'].stream,1)
+        self.assertNotIn('secret',repr(cams[2].streams))
+    def test_native_packet_framing_and_avc(self):
+        from native_port9000 import read_packet,annex_b
+        import struct
+        a,b=socket.socketpair()
+        with a,b:
+            payload=b'\x00\x00\x00\x01\x67\x01'
+            a.sendall(struct.pack('<I',len(payload))+payload)
+            self.assertEqual(read_packet(b,threading.Event(),time.monotonic()+1),payload)
+            self.assertTrue(annex_b(payload))
+            self.assertFalse(annex_b(b'not video'))
+            a.sendall(struct.pack('<I',0))
+            with self.assertRaises(RuntimeError):read_packet(b,threading.Event(),time.monotonic()+1)
     def test_auth_stop(self):
         seen=[]
         def deny(url,stop):seen.append(url);raise LoginRejected()

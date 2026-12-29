@@ -21,7 +21,7 @@ ID=re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
 class App:
     def __init__(self,root):
         self.r=root;root.title('SmartRetailGuard | Universal CCTV Connector');root.geometry('1330x820');root.minsize(1050,720);root.configure(bg=BG)
-        self.events=queue.Queue();self.busy=None;self.devices={};self.ports={};self.port_host=None;self.cams={};self.share=None
+        self.events=queue.Queue();self.busy=None;self.devices={};self.ports={};self.port_host=None;self.cams={};self.share=None;self.last_share_failure=None
         self.bridge=NativeBridge();self.page=0;self.selected=None;self.closed=False;self.img=None
         self.adapters=adapters();self.status=tk.StringVar(value='Scan your authorized shop network or enter a DVR address.')
         self.device_labels={};self.port_labels={};self.jobs=[]
@@ -63,15 +63,15 @@ class App:
         label(controls,'DVR password');self.password=tk.StringVar();entry(controls,self.password,True)
         label(controls,'Preferred stream')
         self.quality=ttk.Combobox(controls,state='readonly',values=['Main stream','Sub stream']);self.quality.current(1);self.quality.pack(fill='x')
-        label(controls,'Fallback channel scan limit (ONVIF auto-detects)')
-        self.limit=ttk.Spinbox(controls,from_=1,to=256);self.limit.set('16');self.limit.pack(fill='x')
+        label(controls,'Channel count / scan limit (ONVIF auto-detects)')
+        self.limit=ttk.Spinbox(controls,from_=1,to=256);self.limit.set('8');self.limit.pack(fill='x')
         self.addbtn=button(controls,'Detect and connect cameras',self.connect,True);self.addbtn.pack(fill='x',pady=(9,4))
         self.cancelbtn=button(controls,'Cancel current detection',self.cancel);self.cancelbtn.pack(fill='x',pady=3);self.cancelbtn.configure(state='disabled')
         button(controls,'Copy discovery report',self.copy_report).pack(fill='x',pady=3)
         tk.Label(controls,text='Open ports are candidates, not verified video.\nOnly scan networks you are authorized to manage.',bg=PANEL,fg=MUTED,wraplength=270,justify='left').pack(fill='x',pady=6)
         ttk.Separator(controls).pack(fill='x',pady=5)
         label(controls,'Website hostname (HTTPS)')
-        self.host=tk.StringVar();entry(controls,self.host)
+        self.host=tk.StringVar(value='smartretailguard-production.up.railway.app');entry(controls,self.host)
         label(controls,'Website device token')
         self.token=tk.StringVar();entry(controls,self.token,True)
         self.sharebtn=button(controls,'Share enabled cameras to website',self.toggle_share,True);self.sharebtn.pack(fill='x',pady=(9,3))
@@ -148,7 +148,7 @@ class App:
         # Report never includes account fields, camera names, token or RTSP URLs.
         report={'selected_dvr':self.port_host,'open_ports':self.ports,
           'candidate_devices':{ip:{'ports':row['ports'],'onvif_detected':bool(row['onvif'])} for ip,row in self.devices.items()},
-          'camera_status':[{'adapter':c.detail,'stream':c.quality,'status':c.status} for c in self.cams.values()]}
+          'camera_status':[{'adapter':c.detail,'stream':c.quality,'status':c.status,'website':c.relay_status,'frames_sent':c.sent} for c in self.cams.values()]}
         self.r.clipboard_clear();self.r.clipboard_append(json.dumps(report,indent=2))
         self.status.set('Discovery report copied (no passwords or device token).')
     def active_share(self):return self.share is not None and not self.share.stop.is_set()
@@ -189,11 +189,13 @@ class App:
                 order=[port]
             elif mode=='ONVIF':
                 order=list(dict.fromkeys([int(urlsplit(u).port or (443 if u.startswith('https:') else 80)) for u in advertised]+[p for p in (80,8899,8080,85,443) if p in found]))
+            elif mode=='Legacy NetViewer-compatible (9000)':
+                order=[9000] if 9000 in found else []
             elif mode=='DVR-IP / XMEye (optional engine)':
                 order=[34567] if 34567 in found else []
             elif mode=='Automatic':
                 onvif_ports=[urlsplit(u).port or (443 if u.startswith('https:') else 80) for u in advertised]
-                order=list(dict.fromkeys(onvif_ports+[p for p,v in found.items() if v=='RTSP verified']+[p for p in (554,8554,10554,80,8899,8080,85,443,34567) if p in found]))
+                order=list(dict.fromkeys(onvif_ports+[p for p,v in found.items() if v=='RTSP verified']+[p for p in (554,8554,10554,9000,80,8899,8080,85,443,34567) if p in found]))
             else:order=[p for p,v in found.items() if v=='RTSP verified' or p in (554,8554,10554)]
             if not order:
                 native=[p for p in found if p in (9000,18004,8000,37777)]
@@ -269,11 +271,13 @@ class App:
         if not self.editable():return
         enabled={i:c for i,c in self.cams.items() if c.enabled}
         if not enabled:return messagebox.showinfo('Cameras','Connect and enable cameras first.')
+        if not any(c.buffer.read()[0] is not None and time.monotonic()-c.buffer.read()[1]<3 for c in enabled.values()):return messagebox.showinfo('Cameras','Wait for a visible live camera frame before sharing.')
         try:host=website_host(self.host.get())
         except ValueError as e:return messagebox.showerror('Website',str(e))
         token=self.token.get().strip()
         if not token:return messagebox.showerror('Device token','Paste the device token from your SmartRetailGuard website.')
         if not messagebox.askyesno('Confirm authorized sharing',f'Share {len(enabled)} enabled camera(s) with {host}? Only proceed with the store owner’s authorization.'):return
+        self.last_share_failure=None
         self.share=Share(host,token,enabled,lambda msg:self.events.put((None,'share',msg)))
         self.share.start();self.token.set('');self.sharebtn.configure(text='Stop website sharing');self.status.set('Registering cameras with your website…')
     def disconnect(self):
@@ -314,7 +318,7 @@ class App:
         while not self.events.empty():
             stop,kind,val=self.events.get_nowait()
             if stop is None:
-                if kind=='share':self.status.set(val)
+                if kind=='share' and not (self.share and self.share.failure):self.status.set(val)
                 continue
             if stop is not self.busy:continue
             if kind=='ports_interim':
@@ -340,12 +344,17 @@ class App:
                     if c.id in self.cams:continue
                     self.cams[c.id]=c;c.start();added+=1
                 self.status.set(f'{added} source(s) added. Confirm live video in preview before sharing.' if added else 'No new usable camera streams detected. Check port, permissions, stream format and channel scan range.')
-        if not self.active_share():self.sharebtn.configure(text='Share enabled cameras to website')
+        if not self.active_share():
+            self.sharebtn.configure(text='Share enabled cameras to website')
+            if self.share and self.share.failure and self.last_share_failure!=self.share.failure:
+                self.last_share_failure=self.share.failure
+                self.status.set(self.share.failure)
+                messagebox.showerror('Website sharing failed',self.share.failure,parent=self.r)
         live=0
         for ident,c in self.cams.items():
             _,stamp=c.buffer.read()
             if c.enabled and time.monotonic()-stamp<3:live+=1
-            values=(ident,c.name,c.detail,c.quality,c.status if c.enabled else 'Disabled',c.relay_status if self.active_share() else ('Stopped' if c.sent else '—'),c.sent)
+            values=(ident,c.name,c.detail,c.quality,c.status if c.enabled else 'Disabled',c.relay_status if self.active_share() or (self.share and self.share.failure) else ('Stopped' if c.sent else '—'),c.sent)
             if self.table.exists(ident):self.table.item(ident,values=values)
             else:self.table.insert('','end',iid=ident,values=values)
         self.summary.set(f'{len(self.cams)} cameras · {live} live · page {self.page+1}/{max(1,math.ceil(len(self.cams)/9))}')

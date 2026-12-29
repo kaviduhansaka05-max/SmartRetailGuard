@@ -53,3 +53,6 @@ backup*/
 # Local dependencies
 third_party/
 
+
+# Website connector download
+!Connector.zip

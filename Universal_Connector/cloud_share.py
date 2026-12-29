@@ -1,9 +1,11 @@
-"""Preserve the uploaded application's authenticated ingest and WebRTC API."""
+﻿"""Preserve the uploaded application's authenticated ingest and WebRTC API."""
 import base64
 import http.client
 import io
 import json
 import re
+import socket
+import ssl
 import threading
 import time
 from urllib.parse import urlsplit
@@ -33,6 +35,8 @@ def post(host,token,path,data):
         r=conn.getresponse()
         r.read(65536)
         if not 200<=r.status<300:raise HttpStatus(r.status)
+        if r.status != 204 and 'text/html' in (r.getheader('Content-Type') or '').lower():
+            raise RuntimeError('Website returned HTML instead of the camera API response.')
     finally:conn.close()
 
 def batches(frames):
@@ -55,7 +59,7 @@ class Share:
     def __init__(self,host,token,sources,report,post_fn=post,relay_fn=relay):
         self.host=website_host(host);self.token=token;self.sources=dict(sources)
         self.report=report;self.post=post_fn;self.relay=relay_fn
-        self.stop=threading.Event();self.thread=None;self.rtc=[]
+        self.stop=threading.Event();self.thread=None;self.rtc=[];self.failure=None
     def start(self):
         self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
     def start_rtc(self):
@@ -65,15 +69,17 @@ class Share:
             t=threading.Thread(target=self.relay,args=(self.host,self.token,group,self.stop,self.report),daemon=True)
             t.start();self.rtc.append(t)
     def run(self):
-        registered=False;started_rtc=False;last={};delay=1
+        registered=False;started_rtc=False;last={};delay=1;stage="registration"
         for s in self.sources.values():s.sent=0;s.relay_status='Registering'
         try:
             while not self.stop.is_set():
                 tick=time.monotonic()
                 try:
                     if not registered:
-                        for ident,c in self.sources.items():
+                        for idx,(ident,c) in enumerate(self.sources.items(),1):
                             if self.stop.is_set():return
+                            stage="registration"
+                            self.report(f"Registering camera {idx}/{len(self.sources)}â€¦")
                             self.post(self.host,self.token,'/api/register',{'camera_id':ident,'display_name':c.name})
                             c.relay_status='Registered'
                         registered=True
@@ -88,6 +94,7 @@ class Share:
                         frames[ident]=encode(im);stamps[ident]=stamp
                     for batch in batches(frames):
                         if self.stop.is_set():return
+                        stage="video upload"
                         self.post(self.host,self.token,'/api/ingest-batch',{'frames':batch})
                         for ident in batch:
                             last[ident]=stamps[ident]
@@ -95,23 +102,38 @@ class Share:
                     delay=1
                     self.stop.wait(max(.02,.25-(time.monotonic()-tick)))
                 except HttpStatus as e:
+                    error=f'HTTP {e.status} during {stage}'
                     if e.status in (401,403):
-                        self.report('Website rejected device token. Generate/check token in the website and reconnect.')
-                        for c in self.sources.values():c.relay_status='Token rejected'
-                        return
-                    if e.status in (400,413):
-                        self.report(f'Website rejected video payload (HTTP {e.status}). Check server compatibility.')
-                        for c in self.sources.values():c.relay_status='Payload rejected'
+                        self.failure=error+' â€” device token rejected. Check the correct store token.'
+                    elif e.status in (400,404,405,413):
+                        self.failure=error+' â€” server rejected the camera ID, endpoint or payload.'
+                    elif 300<=e.status<400:
+                        self.failure=error+' â€” unexpected redirect. Check the website hostname.'
+                    if self.failure:
+                        for c in self.sources.values():c.relay_status=error
+                        self.report(self.failure)
                         return
                     registered=False
-                    for c in self.sources.values():c.relay_status=f'HTTP {e.status} · retrying'
-                    self.report('Website connection interrupted. Retrying automatically.')
+                    for c in self.sources.values():c.relay_status=error+' Â· retrying'
+                    self.report(error+' Â· retrying automatically.')
                     self.stop.wait(delay);delay=min(20,delay*2)
-                except Exception:
+                except Exception as e:
+                    if isinstance(e,ssl.SSLCertVerificationError):
+                        self.failure='TLS certificate verification failed. Check Windows date/time and website certificate.'
+                        for c in self.sources.values():c.relay_status='TLS verification failed'
+                        self.report(self.failure)
+                        return
+                    if isinstance(e,RuntimeError) and str(e)=='Website returned HTML instead of the camera API response.':
+                        self.failure=str(e)
+                        for c in self.sources.values():c.relay_status='Unexpected website response'
+                        self.report(self.failure)
+                        return
                     registered=False
-                    for c in self.sources.values():c.relay_status='Network unavailable · retrying'
-                    self.report('Website connection interrupted. Retrying automatically.')
+                    reason='DNS lookup failed' if isinstance(e,socket.gaierror) else 'Connection timed out' if isinstance(e,TimeoutError) else type(e).__name__
+                    for c in self.sources.values():c.relay_status=reason+' Â· retrying'
+                    self.report(f'{reason} during {stage} Â· retrying automatically.')
                     self.stop.wait(delay);delay=min(20,delay*2)
         finally:
             self.stop.set()
             self.token='' # release held token reference after sender finishes
+
