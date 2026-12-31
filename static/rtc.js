@@ -1,6 +1,9 @@
 // Local/remote WebRTC playback with JPEG fallback and transport diagnostics.
 (() => {
- const peers = new Map(), retry = new Map(), failures = new Map();
+ const peers = new Map(), retry = new Map(), failures = new Map(), reasons = new Map();
+ const MAX_PEERS = 16; // Per dashboard safety budget, not a fixed camera count.
+ const START_INTERVAL = 500;
+ let lastStart = 0;
  let iceServers = [], available = new Set(), statusTime=0, statusBusy=false, lastStatus=0, turnConfigured=false, hosted=false;
  const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
  async function post(path, body) {
@@ -34,6 +37,7 @@
      retry.set(p.id,Date.now()+Math.min(30000,3000*2**Math.min(n-1,4)));
      const img=elements(p.id);
      const suffix=hosted&&!turnConfigured?' · TURN not configured':'';
+     reasons.set(p.id,reason+suffix);
      if(img)img.dataset.rtcReason=reason+suffix;
      label(p.id,'● JPEG fallback · '+reason+suffix);
    }
@@ -47,7 +51,7 @@
      p.video.srcObject=p.stream;
      p.video.addEventListener('playing',()=>{
        p.playing=true;p.lastFrame=Date.now();p.previousFrames=null;
-       failures.delete(p.id);retry.delete(p.id);
+       failures.delete(p.id);retry.delete(p.id);reasons.delete(p.id);
        if(!p.closed)mount(p,elements(p.id));
      });
    }
@@ -70,6 +74,7 @@
    const pc=new RTCPeerConnection({iceServers});
    const p={id,pc,closed:false,playing:false,started:Date.now(),lastVisible:Date.now(),lastLease:0,leaseBusy:false,route:'',statsBusy:false,statsTime:0,disconnectSince:0};
    peers.set(id,p);
+   reasons.set(id,'connecting WebRTC');
    label(id,'Connecting WebRTC…');
    pc.ontrack=e=>{
      if(p.closed)return;
@@ -104,7 +109,7 @@
        await pause(1000);
      }
      if(!p.closed)throw Error('Answer timeout');
-   }catch(e){if(!p.closed)close(p,true,e.message==='ICE gathering timeout'?'ICE gathering timeout':e.message==='Answer timeout'?'signaling timeout':'negotiation failed');}
+   }catch(e){if(!p.closed)close(p,true,e.message==='ICE gathering timeout'?'ICE gathering timeout':e.message==='Answer timeout'?'signaling timeout':(/^HTTP \d+$/.test(e.message||'')?e.message:'negotiation failed'));}
  }
  function lease(p) {
    if(!p.answered||p.leaseBusy||Date.now()-p.lastLease<12000)return;
@@ -153,24 +158,32 @@
      statusBusy=true;statusTime=now;
      post('/rtc/status',{}).then(r=>{available=new Set(r.available||[]);iceServers=r.iceServers||[];turnConfigured=!!r.turnConfigured;hosted=!!r.hosted;lastStatus=Date.now();}).catch(()=>{if(Date.now()-lastStatus>20000)available=new Set();}).finally(()=>statusBusy=false);
    }
-   const shown=new Map(images.filter(visible).map(im=>[im.dataset.cam,im]));
+   const all=new Map(images.map(im=>[im.dataset.cam,im]));
+   const onscreen=new Map(images.filter(visible).map(im=>[im.dataset.cam,im]));
+   // Small grids keep all their camera streams, even during scrolling.
+   // Large grids prioritize visible tiles and retain spare capacity for existing streams.
+   const shown=all.size<=MAX_PEERS?all:new Map([...onscreen].slice(0,MAX_PEERS));
    for(const p of [...peers.values()]){
      const img=shown.get(p.id);
      if(!img){
-       if(now-p.lastVisible>1200)close(p);
+       if(!all.has(p.id)||now-p.lastVisible>10000)close(p);
        continue;
      }
      p.lastVisible=now;
      mount(p,img);lease(p);
+     if(!p.playing){img.dataset.rtcReason='connecting WebRTC';label(p.id,'Connecting WebRTC…');}
+     else delete img.dataset.rtcReason;
      if(p.disconnectSince&&now-p.disconnectSince>12000){close(p,true,'network changed');continue;}
      if(!p.playing&&now-p.started>85000){close(p,true,'video startup timeout');continue;}
      if(p.playing){
        updateRoute(p);
-       const frames=p.video.getVideoPlaybackQuality?.().totalVideoFrames;
+       const quality=p.video.getVideoPlaybackQuality?.();
+       const frames=quality?quality.totalVideoFrames-quality.droppedVideoFrames:undefined;
        if(Number.isFinite(frames)){
          if(p.previousFrames===null||p.previousFrames===undefined){p.previousFrames=frames;p.sampleTime=now;p.lastFrame=now;}
-         if(now-p.sampleTime>=1000){
-           const count=frames-p.previousFrames, fps=count*1000/(now-p.sampleTime);
+         if(now-p.sampleTime>=3000){
+           const count=Math.max(0,frames-p.previousFrames), fps=count*1000/(now-p.sampleTime);
+           p.displayFps=fps;
            if(count>0)p.lastFrame=now;
            label(p.id,videoLabel(p,fps));
            p.previousFrames=frames;p.sampleTime=now;
@@ -179,13 +192,17 @@
        }else label(p.id,videoLabel(p,p.statsFps));
      }
    }
-   // Start at most one new negotiation per tick to avoid CPU spikes.
+   // Stagger starts, but never let two stalled handshakes block every other camera.
    for(const [id,img] of shown){
-     if(!peers.has(id)&&!available.has(id)&&lastStatus){img.dataset.rtcReason='connector not ready';}
-     else if(!peers.has(id)&&available.has(id)&&img.dataset.rtcReason==='connector not ready'){delete img.dataset.rtcReason;}
-     if(peers.size>=8||[...peers.values()].filter(p=>!p.playing).length>=2)continue;
-     if(now-lastStatus<20000&&available.has(id)&&!peers.has(id)&&now>(retry.get(id)||0)){
-       start(id).catch(()=>{retry.set(id,Date.now()+12000);img.dataset.rtcReason='WebRTC configuration error';});break;
+     if(peers.has(id))continue;
+     if(!available.has(id)&&lastStatus){img.dataset.rtcReason='connector not ready';continue;}
+     if(reasons.has(id))img.dataset.rtcReason=reasons.get(id);
+     else if(available.has(id))img.dataset.rtcReason='waiting for WebRTC';
+     if(peers.size>=MAX_PEERS){img.dataset.rtcReason='dashboard stream capacity';continue;}
+     if(now-lastStart<START_INTERVAL)continue;
+     if(now-lastStatus<20000&&available.has(id)&&now>(retry.get(id)||0)){
+       lastStart=now;
+       start(id).catch(()=>{retry.set(id,Date.now()+12000);reasons.set(id,'WebRTC configuration error');});
      }
    }
  }
@@ -198,6 +215,18 @@
      if(img&&p.video&&p.video.parentElement!==img.parentElement)mount(p,img);
    }
  }).observe(root,{childList:true,subtree:true});
+ // Read-only local diagnostics. No credentials, SDP or IP candidates are returned.
+ window.srgStreamingDiagnostics=()=>({
+   cameraCount:new Set([...document.querySelectorAll('img[data-cam]')].map(im=>im.dataset.cam)).size,
+   readyCount:available.size, turnConfigured, hosted,
+   streams:[...document.querySelectorAll('img[data-cam]')].map((img,index)=>{
+     const p=peers.get(img.dataset.cam);
+     return {camera:index+1,ready:available.has(img.dataset.cam),
+       state:p?.playing?'WebRTC':p?'connecting':'JPEG / waiting',
+       connection:p?.pc.connectionState||null,ice:p?.pc.iceConnectionState||null,
+       route:p?.route||null,fps:p?.displayFps??p?.statsFps??null,reason:p?.playing?null:reasons.get(img.dataset.cam)||img.dataset.rtcReason||null};
+   })
+ });
  setInterval(tick,500);
  addEventListener('pagehide',()=>{for(const p of [...peers.values()])close(p);});
  document.addEventListener('visibilitychange',()=>{if(!document.hidden){statusTime=0;retry.clear();tick();}else tick();});

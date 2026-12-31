@@ -6,7 +6,7 @@ import time
 import threading
 from discovery import local_ip
 from onvif_media import discover_profiles,group_profiles,LoginRejected
-from rtc_connector import LatestGrid
+from rtc_connector import LatestGrid, FrameCadence, CAPTURE_FPS
 from native_port9000 import NativeSource, decode_native, prepare as prepare_native
 
 TEMPLATES = {
@@ -100,15 +100,15 @@ class Reader(threading.Thread):
             try:
                 self.status('Connecting')
                 gen=decode_native(self.uri,self.stop) if isinstance(self.uri,NativeSource) else self.decoder(self.uri)
-                last=0
+                cadence=FrameCadence(CAPTURE_FPS)
                 for frame in gen:
                     if self.stop.is_set():break
                     now=time.monotonic()
-                    if now-last<1/15:continue
+                    if not cadence.accept(now):continue
                     img=frame.to_image().convert('RGB')
                     # Native quality is negotiated at the recorder; cap in-memory/relay frame size.
                     img.thumbnail((1920,1080));self.buffer.publish(img)
-                    last=now;retry=1;self.status('Live')
+                    retry=1;self.status('Live')
                 if not self.stop.is_set():self.status('Stream ended · reconnecting')
             except Exception as e:
                 if isinstance(e,LoginRejected) or is_auth_error(e):

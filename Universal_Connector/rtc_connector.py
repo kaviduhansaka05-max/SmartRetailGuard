@@ -7,6 +7,23 @@ import threading
 import time
 from fractions import Fraction
 
+# Independent source and network budgets. Native DVR FPS may be lower.
+CAPTURE_FPS = 30
+WEBRTC_FPS = 25
+WEBRTC_SIZE = (960, 540)
+
+class FrameCadence:
+    """Deadline-based sampling, without systematically halving near-target FPS."""
+    def __init__(self, fps):
+        self.interval = 1 / fps
+        self.next = None
+    def accept(self, now):
+        if self.next is not None and now + .002 < self.next:
+            return False
+        self.next = now + self.interval if self.next is None else max(now, self.next + self.interval)
+        return True
+
+
 class LatestGrid:
     def __init__(self):
         self.lock = threading.Lock()
@@ -47,20 +64,33 @@ def relay(host, token, sources, stop, report):
             self.start = time.monotonic()
             self.next = self.start
             self.last_pts = -1
+            self.last_stamp = -1
         async def recv(self):
             if stop.is_set() or self.readyState != 'live':
                 raise MediaStreamError
             await asyncio.sleep(max(0,self.next-time.monotonic()))
-            self.next = max(self.next+1/15, time.monotonic())
-            im, stamp = self.source.read()
-            if im is None or time.monotonic()-stamp > 2 or stop.is_set():
+            # Do not encode the same capture repeatedly to claim a higher FPS.
+            deadline = time.monotonic() + 4
+            while not stop.is_set() and self.readyState == 'live':
+                im, stamp = self.source.read()
+                if im is not None and stamp != self.last_stamp and time.monotonic()-stamp < 4:
+                    break
+                if time.monotonic() >= deadline:
+                    raise MediaStreamError
+                await asyncio.sleep(.005)
+            else:
                 raise MediaStreamError
+            self.last_stamp = stamp
+            self.next = max(self.next + 1/WEBRTC_FPS, time.monotonic())
             def convert():
-                crop=im.copy()
-                crop.thumbnail((1280,720))
-                # Video encoders expect even dimensions.
+                # Shared capture images are immutable. Resize only if required.
+                crop=im
+                if crop.width>WEBRTC_SIZE[0] or crop.height>WEBRTC_SIZE[1]:
+                    crop=im.copy()
+                    crop.thumbnail(WEBRTC_SIZE)
                 w,h=crop.size
-                crop=crop.crop((0,0,w-w%2,h-h%2))
+                if w%2 or h%2:
+                    crop=crop.crop((0,0,w-w%2,h-h%2))
                 return VideoFrame.from_image(crop)
             frame = await asyncio.to_thread(convert)
             self.last_pts = max(self.last_pts+1, int((time.monotonic()-self.start)*90000))
@@ -86,6 +116,7 @@ def relay(host, token, sources, stop, report):
                 try: await asyncio.to_thread(post,'/api/rtc/answer',{'id':sid,'connector':connector,'failed':True})
                 except Exception: pass
         failures=0
+        failure_started=None
         try:
             while not stop.is_set():
                 try:
@@ -97,6 +128,7 @@ def relay(host, token, sources, stop, report):
                     if failures or not peers:
                         report('WebRTC ready · open Live monitoring for video.')
                     failures=0
+                    failure_started=None
                     active=set(result['active'])
                     for sid, pc in list(peers.items()):
                         if sid not in active or pc.connectionState in ('failed','closed'):
@@ -111,8 +143,10 @@ def relay(host, token, sources, stop, report):
                             jobs[sid]=asyncio.create_task(make(offer, result.get("iceServers", [])))
                 except Exception as e:
                     failures+=1
-                    if failures==1: report('WebRTC signaling unavailable; JPEG fallback remains active.')
-                    if failures>=3:
+                    if failures==1:
+                        failure_started=time.monotonic()
+                        report('WebRTC signaling unavailable; retaining existing streams while reconnecting.')
+                    if failures>=3 and time.monotonic()-failure_started>=25:
                         for task in jobs.values():task.cancel()
                         await asyncio.gather(*jobs.values(),return_exceptions=True)
                         await asyncio.gather(*(p.close() for p in peers.values()),return_exceptions=True)
