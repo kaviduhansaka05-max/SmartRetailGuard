@@ -24,7 +24,7 @@ function theftAlert(e){
 const behaviourRules=[
  [/\bSAM5\b|\b(?:bending|squatting)\b/i,'Repeated bending or squatting detected (+3)'],
  [/\bSAM10\b|holding.*(?:looking|look).*?(?:away|elsewhere)/i,'Holding a product while looking away (+2)'],
- [/head\s+(?:swinging|movements?)|shoulder\s+(?:orientation|movements?)/i,'Repeated head or shoulder movements detected (+2)'],
+ [/head\s+(?:swinging|movements?|turns?)|shoulder\s+(?:orientation|movements?|turns?)/i,'Repeated head or shoulder movements detected (+2)'],
  [/over[ -]?patrolling|repeated movement around the same area/i,'Repeated movement around the same area (+2)']
 ]
 function alertReasons(e){
@@ -69,7 +69,7 @@ function aiText(c){
 }
 function preview(c){
  if(!c)return '<section class=card><h2>Camera preview</h2><div class=view><div>'+icon(4)+'<br>No camera connected</div></div>'+button('connect','+ Connect camera','primary')+'</section>'
- return `<section class=card><div class=spread><b>${esc(c.name)}</b><span class="pill ${c.online?'green':''}" data-rate="${esc(c.id)}">${c.online?'● Live':'Offline'}</span></div><div class=view>${c.online?'<img alt="Camera preview" data-cam="'+c.id+'" src="/frame/'+c.id+'?v='+c.ts+'">':'Waiting for the shop connector'}</div><div class=spread><small>${esc(c.zone||'No zone')} · ${esc(c.id)}</small>${button('edit:'+c.id,'Edit camera','link')}</div><p data-ai="${c.id}">${esc(aiText(c))}</p>${data.hosted?'':`<button type=button data-tune="${c.id}">Camera analysis</button>`}</section>`
+ return `<section class=card><div class=spread><b>${esc(c.name)}</b><span class="pill ${c.online?'green':''}" data-rate="${esc(c.id)}">${c.online?'● Live':'Offline'}</span></div><div class=view>${c.online?'<img alt="Camera preview" data-cam="'+c.id+'" src="/frame/'+c.id+'?v='+c.ts+'">':'Waiting for the shop connector'}</div><div class=spread><small>${esc(c.zone||'No zone')} · ${esc(c.id)}</small>${button('edit:'+c.id,'Edit camera','link')}</div><p data-ai="${c.id}">${esc(aiText(c))}</p><button type="button" data-srg-zone="${esc(c.id)}">Configure AI zones</button>${data.hosted?'':`<button type=button data-tune="${c.id}">Camera analysis</button>`}</section>`
 }
 // Live monitoring uses the receiver's actual currently-online camera inventory.
 const mobileLiveLayout=window.matchMedia('(max-width: 800px)');
@@ -116,13 +116,14 @@ function render(){
  const rows=filtered()
  body=`<section class=card><div class="row actions"><select id=filter>${options(['All','New','Reviewing','Resolved','Dismissed','Cashier','Shop floor','Priority','Urgent','High','Review'],filter)}</select><label>From <input type=date id=since value="${since}"></label><label>To <input type=date id=until value="${until}"></label>${button('reset','Reset')}${page===5?button('csv','Export CSV')+button('print','Print / PDF'):button('import','Import report','primary')}</div><p>${rows.length} results · Received time in Sri Lanka · Latest 2,000 events</p>${page===5?metrics(rows):''}${eventList(rows)}</section>`
  }
- if(page===3)body=(data.hosted?'<div class="row"><button class="primary" data-vt-create>Upload video for testing</button>'+button('go:7','View test analytics')+'</div>':'')+analyticsPage()
+ if(page===3)body='<div id="srg-live-analytics">Loading live analytics…</div><details><summary>Recorded video analytics import</summary>'+(data.hosted?'<div class="row"><button class="primary" data-vt-create>Upload video for testing</button>'+button('go:7','View test analytics')+'</div>':'')+analyticsPage()+'</details>'
  if(page===7)body=data.hosted?'<section class="card"><div class="spread"><div><h2>Recorded-video testing</h2><p>Test results stay separate from live incidents and shop statistics.</p></div><button class="primary" data-vt-create>Upload video for testing</button></div></section><div id="video-test-list">Loading tests…</div>':'<section class="card"><p>Open your hosted SmartRetailGuard dashboard to start a phone-notification video test.</p></section>'
  if(page===4)body='<div class=grid>'+cs.map(preview).join('')+'</div>'+button('connect','+ Connect camera','primary')
  if(page===6)body=`<div class=grid><form class=card id=settings><h2>Store & notifications</h2>${field('Store name','store',data.store)}<p>${esc(data.email)} · ${data.db}</p><label><input type=checkbox name=notify ${data.notify?'checked':''}> Notify me about new alerts</label><p>${data.hosted?'Enable mobile Web Push in the next panel.':'Browser notifications require permission and an open dashboard.'} Email delivery ${data.mail?'configured':data.email_verified?'requires SMTP setup':'is disabled until email verification is available'}.</p><div class=row><button class=primary>Save settings</button>${data.hosted?'':button('allow','Enable browser alerts')}</div></form>${data.hosted?mobilePushCard():''}<section class=card><h2>Camera connections</h2><p>Pair a shop computer, download the connector or set up a legacy DVR.</p>${button('connect','Connect camera','primary')}<hr><h2>Device access</h2><p>${data.paired?'Replacing the token disconnects existing devices.':'Create a private token for the shop connector and report uploader.'}</p>${button('token',data.paired?'Replace token':'Create token')}</section><section class=card><h2>Detection reports</h2><p>Import cashier_report.json or FINAL_SUMMARY.json. The connector download includes Report Sync for automatic uploads.</p>${button('import','Import JSON')}</section></div>`
  root.innerHTML=`<aside>${brand}<nav>${pages.map((x,i)=>button('go:'+i,icon(i)+x,page===i?'current':'')).join('')}</nav><div class=shop>${esc(data.store)}<br><small>Asia / Colombo</small></div></aside><main><header><input id=search placeholder="Search incidents and sources…" value="${esc(search)}"><div class=row>${button('new',icon(7)+es.filter(x=>x.status==='New').length)}<span class=avatar>${esc(data.email[0].toUpperCase())}</span>${button('logout','Sign out')}</div></header><article><div class=spread><div><h1>${pages[page]}</h1><p>${page===2?'Review each cue before drawing conclusions.':esc(data.store)}</p></div>${page<2?button('connect','+ Connect camera','primary'):''}</div><br>${body}</article></main>`
  window.SRGPush?.onRender()
  window.SRGVideoTests?.refresh(true)
+ window.SRGLiveAI?.onRender()
 }
 function show(title,html){modal.innerHTML='<div class=spread><h2>'+title+'</h2>'+button('close','Close','link')+'</div>'+html;if(!modal.open)modal.showModal()}
 function freshSetup(mode){
@@ -221,6 +222,7 @@ document.addEventListener('click',async e=>{
  const x=data.events.find(x=>x.id===id)
  show('Review incident',`<form id=review>${!data.hosted&&/^[0-9a-f]{32}$/.test(id)?'<img style="width:100%;border-radius:8px" alt="Review snapshot" src="/evidence/'+id+'">':''}<input type=hidden name=id value="${id}"><h2>${esc(alertTitle(x))}</h2><small>${date(x.created)} · ${/^Upload:/i.test(x.source)||/\.(mp4|avi|mov|mkv|webm|m4v)$/i.test(x.source)?'Recorded footage':esc(x.source)} · ${esc(x.risk)}</small>${reviewText(x)}<label>Decision<select name=status>${options(['New','Reviewing','Resolved','Dismissed'],x.status)}</select></label><label>Review notes<textarea rows=4 name=notes>${esc(x.notes)}</textarea></label><button class=primary>Save review</button></form>`)
  }
+ if(a==='event')window.SRGLiveAI?.evidence(id)
  if(a==='focus-camera'){
    if(page!==1||!data.cams.some(c=>c.id===id&&c.online))return;
    if(liveCam!==id){liveCam=id;render();}

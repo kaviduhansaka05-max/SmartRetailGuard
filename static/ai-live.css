@@ -1,0 +1,15 @@
+.srg-zone-editor{display:grid;gap:12px}
+.srg-zone-stage{background:#0c1828;border-radius:8px;overflow:hidden;text-align:center}
+#srg-zone-canvas{display:block;max-width:100%;width:auto;height:auto;max-height:380px;margin:0 auto;cursor:crosshair;touch-action:manipulation}
+#srg-zone-canvas[hidden]{display:none}
+#srg-zone-list{display:grid;gap:8px}
+#srg-zone-error{color:#b91c1c;margin:0}
+.srg-analysis-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:12px 0}
+#srg-live-analytics{display:grid;gap:12px;margin-bottom:20px}
+.srg-analysis-row{padding:8px 0;border-bottom:1px solid #e2e8f0}
+.srg-zone-table{width:100%;text-align:left;border-spacing:0 8px}
+.srg-zone-table th,.srg-zone-table td{padding:5px}
+.srg-incident-image img{max-width:100%;height:auto;border-radius:8px}
+
+.srg-zone-map{display:block;width:100%;height:auto;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:8px;margin-top:6px}
+.srg-traffic-bar{min-width:120px;background:linear-gradient(90deg,#dbeafe var(--traffic),transparent var(--traffic));border-radius:5px;padding:4px 8px;text-align:right}

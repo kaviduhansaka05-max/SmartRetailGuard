@@ -9,6 +9,7 @@ from PIL import Image
 import monitoring
 import push_notifications as mobile_push
 import video_tests
+import ai_live
 from vision import owner_view
 import os,time,json,re,io,hashlib,secrets,threading,smtplib,ssl,base64,binascii
 from email.message import EmailMessage
@@ -50,6 +51,7 @@ with db.begin() as c:
     upgrade(c, pg)
     mobile_push.upgrade_push(c, pg)
     video_tests.upgrade(c, pg)
+    ai_live.upgrade(c, pg)
 push_config=mobile_push.configure(hosted)
 frames={}
 attempts=deque(maxlen=64)
@@ -286,6 +288,10 @@ def publish_event(key,source,kind,title,rank,detail,stamp):
     if r and r.notify and r.email_verified and os.getenv('SMTP_HOST'):
         threading.Thread(target=mail,args=(r.email,1,owner_view(dict(kind=kind,title=title,risk=rank,source=source,details=detail))),daemon=True).start()
 
+def ai_mail(address,count):
+    if os.getenv('SMTP_HOST'):
+        threading.Thread(target=mail,args=(address,count),daemon=True).start()
+ai_live.install(app,db,mobile_push.enqueue_alerts,ai_mail)
 if not hosted:monitoring.install(app,publish_event,frames)
 from rtc_server import install as install_rtc
 def rtc_registered():
