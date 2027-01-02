@@ -42,7 +42,7 @@ class ManagedTurn:
                 start=now
                 url='https://rtc.live.cloudflare.com/v1/turn/keys/'+key+'/credentials/generate-ice-servers'
                 request=urllib.request.Request(url,data=json.dumps({'ttl':TTL}).encode(),
-                    headers={'Authorization':'Bearer '+secret,'Content-Type':'application/json'},method='POST')
+                    headers={'Authorization':'Bearer '+secret,'Content-Type':'application/json','User-Agent':'SmartRetailGuard/1.0'},method='POST')
                 with self.opener(request,timeout=4) as response:
                     raw=json.loads(response.read(65536))
                 servers=[]
