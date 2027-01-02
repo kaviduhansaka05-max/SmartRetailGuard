@@ -1,4 +1,4 @@
-﻿"""Preserve the uploaded application's authenticated ingest and WebRTC API."""
+"""Preserve the uploaded application's authenticated ingest and WebRTC API."""
 import base64
 import http.client
 import io
@@ -56,9 +56,10 @@ def encode(image):
     return base64.b64encode(f.getvalue()).decode('ascii')
 
 class Share:
-    def __init__(self,host,token,sources,report,post_fn=post,relay_fn=relay):
+    def __init__(self,host,token,sources,report,post_fn=post,relay_fn=relay,ai=False,ai_report=None):
         self.host=website_host(host);self.token=token;self.sources=dict(sources)
-        self.report=report;self.post=post_fn;self.relay=relay_fn
+        self.report=report;self.post=post_fn;self.relay=relay_fn;self.ai=ai;self.edge=None;self.ai_report=ai_report or report
+        if not 1<=len(self.sources)<=5:raise ValueError("Select one to five enabled cameras.")
         self.stop=threading.Event();self.thread=None;self.rtc=[];self.failure=None
     def start(self):
         self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
@@ -76,14 +77,16 @@ class Share:
                 tick=time.monotonic()
                 try:
                     if not registered:
-                        for idx,(ident,c) in enumerate(self.sources.items(),1):
-                            if self.stop.is_set():return
-                            stage="registration"
-                            self.report(f"Registering camera {idx}/{len(self.sources)}â€¦")
-                            self.post(self.host,self.token,'/api/register',{'camera_id':ident,'display_name':c.name})
-                            c.relay_status='Registered'
+                        self.report(f"Registering {len(self.sources)} selected cameras…")
+                        self.post(self.host,self.token,'/api/live-cameras',{'cameras':[{'camera_id':i,'display_name':c.name} for i,c in self.sources.items()]})
+                        for c in self.sources.values():c.relay_status='Registered'
                         registered=True
-                        if not started_rtc:self.start_rtc();started_rtc=True
+                        if not started_rtc:
+                            self.start_rtc();started_rtc=True
+                            if self.ai:
+                                from edge_bridge import EdgeBridge
+                                self.edge=EdgeBridge(self.sources,self.host,self.token,self.ai_report,self.stop)
+                                self.edge.start()
                         self.report('Website authenticated. Streaming live camera frames.')
                     frames={};stamps={}
                     for ident,c in self.sources.items():
@@ -105,7 +108,7 @@ class Share:
                     error=f'HTTP {e.status} during {stage}'
                     if e.status in (401,403):
                         self.failure=error+' â€” device token rejected. Check the correct store token.'
-                    elif e.status in (400,404,405,413):
+                    elif e.status in (400,404,405,409,413):
                         self.failure=error+' â€” server rejected the camera ID, endpoint or payload.'
                     elif 300<=e.status<400:
                         self.failure=error+' â€” unexpected redirect. Check the website hostname.'

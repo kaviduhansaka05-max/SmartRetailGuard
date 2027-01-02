@@ -11,6 +11,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from PIL import Image
+import live_selection
 
 TZ = timezone(timedelta(hours=5, minutes=30))
 ID = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
@@ -78,10 +79,12 @@ def queue_recommendation(avg):
     if n<=7:return 'High','Suggest opening another cashier.'
     return 'Very high','Additional staff support is needed.'
 
-def summarize(rows,configs,now,days):
+def summarize(rows,configs,now,days,active=None):
     start=(datetime.fromtimestamp(now,TZ).replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(days=days-1))
     hourly=defaultdict(lambda:[0,0]); zones={}; latest={}; observed=defaultdict(float)
     total_entries=0; total_exits=0; has_count=False
+    occupancy_bins=defaultdict(dict)
+    active=set(configs) if active is None else set(active)
     for cid,ts,packet in rows:
         if not start.timestamp()<=ts<=now+60:continue
         h=datetime.fromtimestamp(ts,TZ).strftime('%Y-%m-%d %H:00')
@@ -89,6 +92,11 @@ def summarize(rows,configs,now,days):
             has_count=True; total_entries+=packet['entered']; total_exits+=packet['exited']
             hourly[h][0]+=packet['entered']; hourly[h][1]+=packet['exited']
         observed[cid]+=packet['observed_seconds']
+        sample=packet.get('sample_stamp',ts)
+        if packet.get('people_now') is not None and cid in active and packet['role']==configs.get(cid,{}).get('role'):
+            bucket=int(sample//5)
+            prior=occupancy_bins[bucket].get(cid)
+            if prior is None or sample>=prior[0]:occupancy_bins[bucket][cid]=(sample,packet['people_now'])
         if cid not in latest or ts>=latest[cid][0]:latest[cid]=(ts,packet)
         for z in packet['zones']:
             key=(cid,z['id'])
@@ -116,7 +124,8 @@ def summarize(rows,configs,now,days):
     current=[]
     for cid,c in configs.items():
         stamp,p=latest.get(cid,(0,{}))
-        fresh=now-stamp<=40 and c.get('role')==p.get('role')
+        sample=p.get('sample_stamp',stamp)
+        fresh=cid in active and -2<=now-sample<=12 and c.get('role')==p.get('role')
         live_avg=None;live_recommendation=None
         if fresh and p.get('role')=='cashier':
             q=next((z for z in p.get('zones',[]) if z['type']=='Cashier Queue Zone' and z['observed_seconds']>0),None)
@@ -124,6 +133,9 @@ def summarize(rows,configs,now,days):
                 live_avg=round(q['person_seconds']/q['observed_seconds'],2);_,live_recommendation=queue_recommendation(live_avg)
         current.append({'id':cid,'name':c.get('name',cid),'role':c.get('role','off'),
                         'zones':c.get('zones',[]),'fresh':fresh,'last_sample':stamp or None,'observed_seconds':round(observed[cid],2),
+                        'active':cid in active,'people_now':p.get('people_now') if fresh else None,
+                        'analysis_delay_s':p.get('analysis_delay_s') if fresh else None,
+                        'analyzed_samples':p.get('analyzed_samples') if fresh else None,'due_samples':p.get('due_samples') if fresh else None,
                         'queue_now':p.get('queue_now') if fresh and p.get('role')=='cashier' else None,
                         'queue_average_recent':live_avg,'queue_recommendation_recent':live_recommendation,
                         'capabilities':p.get('capabilities',{}) if fresh else {},
@@ -137,7 +149,19 @@ def summarize(rows,configs,now,days):
     if hourly and any(v[0]>0 for v in hourly.values()):
         busiest=max(hourly,key=lambda h:hourly[h][0])
         recommendations.append({'finding':'Peak observed entry hour: '+busiest,'recommendation':'Plan staff support and distribute high-demand products to reduce crowding.','basis':'Observed directional doorway entries'})
-    return {'format':'SmartRetailGuard-Live-Analytics-v1','days':days,'period_start':start.isoformat(),
+    measured=[c for c in current if c['people_now'] is not None]
+    complete=[(k,sum(v[1] for v in b.values())) for k,b in occupancy_bins.items() if active and set(b)==active]
+    peak=max(complete,key=lambda x:x[1],default=None)
+    crowded=max(measured,key=lambda c:c['people_now'],default=None)
+    crowded_zone=max((z for z in zones.values() if z['average_detected_people'] is not None),key=lambda z:z['average_detected_people'],default=None)
+    queue=[c['queue_now'] for c in current if c['queue_now'] is not None]
+    return {'people_visible':sum(c['people_now'] for c in measured) if measured else None,
+            'measured_cameras':len(measured),'active_cameras':len(active),
+            'crowded_camera':None if crowded is None else {'name':crowded['name'],'people':crowded['people_now']},
+            'crowded_zone':None if crowded_zone is None else {'name':crowded_zone['name'],'average':crowded_zone['average_detected_people']},
+            'peak_occupancy':None if peak is None else {'time':datetime.fromtimestamp(peak[0]*5,TZ).isoformat(),'people':peak[1]},
+            'queue_people':sum(queue) if queue else None,'recommended_cashiers':max(1,math.ceil(sum(queue)/3)) if queue else None,
+            'format':'SmartRetailGuard-Live-Analytics-v1','days':days,'period_start':start.isoformat(),
             'total_entries':total_entries if has_count else None,'total_exits':total_exits if has_count else None,
             'estimated_inside_at_end':None,'peak_entry_period':max(hourly,key=lambda h:hourly[h][0]) if hourly and any(x[0] for x in hourly.values()) else None,
             'hourly_traffic':[{'period':h,'entered':v[0],'exited':v[1]} for h,v in sorted(hourly.items())],
@@ -166,10 +190,19 @@ def install(app,db,notify,mail):
         for x in rows(c,'SELECT camera_id,config FROM srg_ai_config WHERE store_id=:s',s=g.store_id).mappings():
             if x['camera_id'] in result:result[x['camera_id']].update(json.loads(x['config']))
         return result
+    def active_camera(c,cid):
+        ids=live_selection.get(c,g.store_id)
+        return ids is not None and cid in ids and registered(c,cid) is not None
     def bad(error):return {'error':str(error)},400
     @app.get('/ai/config')
     def ai_config_get():
         with db.connect() as c:return {'cameras':configs(c)}
+    @app.get('/api/ai/config')
+    def ai_device_config():
+        with db.connect() as c:
+            active=live_selection.get(c,g.store_id)
+            result=configs(c)
+            return {'cameras':{k:v for k,v in result.items() if active is not None and k in active}}
     @app.post('/ai/config')
     def ai_config_set():
         d=request.get_json(silent=True)
@@ -181,7 +214,7 @@ def install(app,db,notify,mail):
             # Lock the tenant row to serialize role changes on PostgreSQL.
             if c.dialect.name=='postgresql':rows(c,'SELECT id FROM srg_store WHERE id=:s FOR UPDATE',s=g.store_id)
             if registered(c,cid) is None:abort(404)
-            if v['role']=='cashier' and any(k!=cid and a['role']=='cashier' for k,a in configs(c).items()):
+            if v['role']=='cashier' and any(k!=cid and a['role']=='cashier' for k,a in configs(c).items() if k in (live_selection.get(c,g.store_id) or {cid})):
                 return {'error':'Only one dedicated cashier camera is supported by this version.'},409
             rows(c,'INSERT INTO srg_ai_config(store_id,camera_id,config) VALUES(:s,:i,:v) ON CONFLICT(store_id,camera_id) DO UPDATE SET config=:v',s=g.store_id,i=cid,v=json.dumps(v))
         return {'ok':True}
@@ -199,11 +232,17 @@ def install(app,db,notify,mail):
         for z in p['zones']:
             if not isinstance(z,dict) or not valid_id(z.get('id')) or not label(z.get('name')) or not isinstance(z.get('type'),str) or z.get('type') not in ZONES:abort(400)
             if not number(z.get('observed_seconds'),0,120) or not number(z.get('person_seconds'),0,120000) or type(z.get('maximum_detected')) is not int or not 0<=z['maximum_detected']<=1000:abort(400)
+        for k,lo,hi in [('people_now',0,1000),('analysis_delay_s',0,300),('sample_stamp',time.time()-86400*31,time.time()+120),('analyzed_samples',0,10000),('due_samples',0,10000)]:
+            if k in p and not number(p[k],lo,hi):abort(400)
+        if any(k in p and type(p[k]) is not int for k in ('people_now','analyzed_samples','due_samples')):abort(400)
+        if p.get('due_samples',0)<p.get('analyzed_samples',0):abort(400)
         if p.get('coverage') not in ('sampled','reduced','target_met') or not isinstance(p.get('capabilities'),dict):abort(400)
         if any(k not in ('has_drawer','has_cash','same_frame_100doh') or type(v) is not bool for k,v in p['capabilities'].items()):abort(400)
         if len(json.dumps(p))>40000:abort(400)
         with db.begin() as c:
-            if registered(c,d['camera_id']) is None:abort(404)
+            if not active_camera(c,d['camera_id']):abort(404)
+            cfg=configs(c)[d['camera_id']]
+            if p['role']!=cfg.get('role') or not {z['id'] for z in p['zones']}.issubset({z['id'] for z in cfg.get('zones',[])}):return {'error':'Camera configuration changed'},409
             n=rows(c,'INSERT INTO srg_ai_batch(store_id,id,camera_id,stamp,payload) VALUES(:s,:i,:cid,:t,:p) ON CONFLICT(store_id,id) DO NOTHING',s=g.store_id,i=d['id'],cid=d['camera_id'],t=stamp,p=json.dumps(p)).rowcount
         return {'added':n}
     @app.get('/ai/analytics')
@@ -213,7 +252,7 @@ def install(app,db,notify,mail):
         with db.connect() as c:
             rs=rows(c,'SELECT camera_id,stamp,payload FROM srg_ai_batch WHERE store_id=:s AND stamp>=:t ORDER BY stamp LIMIT 250001',s=g.store_id,t=start).fetchall()
             if len(rs)>250000:return {'error':'Too many measurements for this period; choose today.'},422
-            return summarize([(cid,float(t),json.loads(p)) for cid,t,p in rs],configs(c),now,days)
+            return summarize([(cid,float(t),json.loads(p)) for cid,t,p in rs],configs(c),now,days,live_selection.get(c,g.store_id))
     @app.post('/ai/incident')
     def ai_incident():
         d=request.get_json(silent=True)
@@ -234,8 +273,10 @@ def install(app,db,notify,mail):
                     im.verify()
             except (ValueError,TypeError,binascii.Error,OSError,Image.DecompressionBombError):abort(400)
         with db.begin() as c:
+            if not active_camera(c,d['camera_id']):abort(404)
             name=registered(c,d['camera_id'])
-            if name is None:abort(404)
+            if 'analysis_delay_s' in d and number(d['analysis_delay_s'],0,300):
+                details=(details+' · Local analysis delay: %.2fs · Website receipt delay: %.2fs.'%(d['analysis_delay_s'],max(0,time.time()-stamp)))[:1500]
             eid=hashlib.sha256(('srg-ai:'+d['id']).encode()).hexdigest()
             n=rows(c,"INSERT INTO srg_events(store_id,id,kind,title,details,source,risk,created,status,notes) VALUES(:s,:i,:k,:t,:d,:src,:r,:ts,'New','') ON CONFLICT(store_id,id) DO NOTHING",s=g.store_id,i=eid,k=d['kind'],t=d['title'],d=details,src=(name+' ('+d['camera_id']+')')[:120],r=d['risk'],ts=stamp).rowcount
             if image and n:

@@ -10,6 +10,7 @@ import monitoring
 import push_notifications as mobile_push
 import video_tests
 import ai_live
+import live_selection
 from vision import owner_view
 import os,time,json,re,io,hashlib,secrets,threading,smtplib,ssl,base64,binascii
 from email.message import EmailMessage
@@ -52,6 +53,7 @@ with db.begin() as c:
     mobile_push.upgrade_push(c, pg)
     video_tests.upgrade(c, pg)
     ai_live.upgrade(c, pg)
+    live_selection.upgrade(c)
 push_config=mobile_push.configure(hosted)
 frames={}
 attempts=deque(maxlen=64)
@@ -59,14 +61,19 @@ auth_lock=threading.Lock()
 def digest(b): return hashlib.sha256(b).hexdigest()
 def store(c, sid=None): return one(c,'select * from srg_store where id=:s',s=sid if sid is not None else g.store_id)
 def frame_key(i): return (g.store_id,i) if hosted else i
-def registered_ids(c): return set(run(c,'select id from srg_cameras where store_id=:s',s=g.store_id).scalars())
+def registered_ids(c):
+    ids=set(run(c,'select id from srg_cameras where store_id=:s',s=g.store_id).scalars())
+    active=live_selection.get(c,g.store_id)
+    return set(sorted(ids)[:live_selection.LIMIT]) if active is None else ids & active
+def edge_selected():
+    with db.connect() as c:return live_selection.edge(c,g.store_id)
 def value(v,n=120): return str(v or '').strip()[:n]
 def valid(v): return isinstance(v,str) and bool(re.fullmatch('[A-Za-z0-9_-]{1,64}',v))
 @app.before_request
 def guard():
     if not hosted and req.host.split(':')[0] not in ('127.0.0.1','localhost'): abort(403)
     if req.endpoint=='video_test_worker':return
-    if req.endpoint in ('register','ingest','ingest_batch','push','rtc_poll','rtc_answer_post','rtc_stop'):
+    if req.endpoint in ('register','ingest','ingest_batch','push','rtc_poll','rtc_answer_post','rtc_stop','select_live_cameras','ai_device_config','ai_telemetry','ai_incident'):
         a=req.headers.get('Authorization','')
         if not a.startswith('Bearer ') or len(a)>256:abort(401)
         with db.connect() as c:
@@ -143,7 +150,9 @@ def state():
         if not g.store_id:return {'setup':not hosted and not bool(store(c,1)), 'signup':hosted,'hosted':hosted}
         r=store(c)
         cams=[]
+        active=registered_ids(c)
         for m in run(c,'select id,name,zone from srg_cameras where store_id=:s order by name',s=g.store_id).mappings():
+            if m.id not in active:continue
             ts=frames.get(frame_key(m.id),(0,))[0]
             cams.append(dict(m,analysis={'mode':'off','zones':{},'info':'Analysis on shop computer','warnings':[],'processed':0} if hosted else monitoring.camera_info(m.id),online=(time.time()-ts<15 or (hosted and rtc_available(g.store_id,m.id))),ts=ts))
         events=[owner_view(dict(x)) for x in run(c,'select id,kind,title,details,source,risk,created,status,notes from srg_events where store_id=:s order by created desc limit 2000',s=g.store_id).mappings()]
@@ -165,18 +174,39 @@ def manage():
             run(c,'update srg_events set status=:s,notes=:n where id=:i and store_id=:sid',sid=g.store_id,s=d['status'],n=value(d['notes'],1500),i=d['id'])
         else:abort(400)
     return {}
+@app.post('/api/live-cameras')
+def select_live_cameras():
+    obj=req.get_json(silent=True)
+    arr=obj.get('cameras') if isinstance(obj,dict) else None
+    if not isinstance(arr,list) or not 1<=len(arr)<=live_selection.LIMIT:return {'error':'Select one to five cameras.'},400
+    if any(not isinstance(x,dict) or not valid(x.get('camera_id')) for x in arr):abort(400)
+    ids={x['camera_id'] for x in arr}
+    if len(ids)!=len(arr):abort(400)
+    with db.begin() as c:
+        live_selection.lock(c,g.store_id)
+        for x in arr:
+            i=x['camera_id']
+            run(c,"insert into srg_cameras(store_id,id,name,zone) values(:sid,:i,:n,'') on conflict(store_id,id) do nothing",sid=g.store_id,i=i,n=value(x.get('display_name')) or i)
+        live_selection.set_ids(c,g.store_id,ids)
+    return {'ok':True,'limit':live_selection.LIMIT}
+
 @app.post('/api/register')
 def register():
-    d=req.json
-    i=d.get('camera_id','')
+    d=req.get_json(silent=True)
+    i=d.get('camera_id','') if isinstance(d,dict) else ''
     if not valid(i):abort(400)
     with db.begin() as c:
+        live_selection.lock(c,g.store_id)
+        active=registered_ids(c)
+        if live_selection.edge(c,g.store_id) and i not in active:return {'error':'Use the current connector to change active cameras.'},409
+        if len(active | {i})>live_selection.LIMIT:return {'error':'Maximum five active cameras. Update connector or select a new camera set.'},409
         run(c,"insert into srg_cameras(store_id,id,name,zone) values(:sid,:i,:n,'') on conflict(store_id,id) do nothing",sid=g.store_id,i=i,n=value(d.get('display_name')) or i)
+        live_selection.set_ids(c,g.store_id,active | {i},live_selection.edge(c,g.store_id))
     return {'ok':True}
 @app.post('/api/ingest/<i>')
 def ingest(i):
     with db.connect() as c:
-        if not one(c,'select id from srg_cameras where id=:i and store_id=:sid',i=i,sid=g.store_id):abort(404)
+        if i not in registered_ids(c):abort(404)
     try:
         im=Image.open(io.BytesIO(req.data))
         if im.format!='JPEG' or im.width*im.height>9000000:abort(400)
@@ -189,7 +219,7 @@ def ingest(i):
             payload=b.getvalue()
     except (OSError,ValueError):abort(400)
     frames[frame_key(i)]=(time.time(),payload)
-    if not hosted:monitoring.receive(i,*frames[i])
+    if not hosted and not edge_selected():monitoring.receive(i,*frames[i])
     return '',204
 @app.post('/api/ingest-batch')
 def ingest_batch():
@@ -214,7 +244,7 @@ def ingest_batch():
     stamp=time.time()
     for i,payload in decoded.items():
         frames[frame_key(i)]=(stamp,payload)
-        if not hosted:monitoring.receive(i,stamp,payload)
+        if not hosted and not edge_selected():monitoring.receive(i,stamp,payload)
     return '',204
 
 @app.post('/preview-batch')
@@ -226,8 +256,10 @@ def preview_batch():
     if not isinstance(known,dict) or len(known)>16:abort(400)
     if any(not isinstance(i,str) or not valid(i) or not isinstance(v,str) or len(v)>64 for i,v in known.items()):abort(400)
     out={}
+    with db.connect() as c:active=registered_ids(c)
     now=time.time()
     for i,seq in known.items():
+        if i not in active:continue
         stamp,raw=frames.get(frame_key(i),(0,None))
         if raw is None or now-stamp>15:continue
         marker=str(stamp)
@@ -237,9 +269,11 @@ def preview_batch():
 
 @app.get('/frame/<i>')
 def frame(i):
+    with db.connect() as c:
+        if i not in registered_ids(c):abort(404)
     t,b=frames.get(frame_key(i),(0,None))
     if time.time()-t>15:abort(404)
-    return Response(b if hosted else monitoring.preview(i,b),mimetype='image/jpeg')
+    return Response(b if hosted or edge_selected() else monitoring.preview(i,b),mimetype='image/jpeg')
 def mail(address,count,summary=None):
     try:
         msg=EmailMessage()

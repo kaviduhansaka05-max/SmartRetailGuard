@@ -99,7 +99,9 @@
   }
   function renderAnalytics(r){
     const target=$('srg-live-analytics');if(!target)return;
-    const metrics=[['Doorway entries',fmt(r.total_entries)],['Doorway exits',fmt(r.total_exits)],['Peak entry hour',r.peak_entry_period||'—'],['Busiest observed shelf',r.busiest_zones[0]||'—']];
+    const count=r.people_visible==null?'—':fmt(r.people_visible)+(r.measured_cameras<r.active_cameras?' (partial)':'');
+    const peak=r.peak_occupancy?new Date(r.peak_occupancy.time).toLocaleTimeString('en-LK',{timeZone:'Asia/Colombo',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' · '+fmt(r.peak_occupancy.people):'—';
+    const metrics=[['People visible',count],['Most crowded camera',r.crowded_camera?r.crowded_camera.name+' · '+fmt(r.crowded_camera.people):'—'],['Most crowded zone',r.crowded_zone?r.crowded_zone.name+' · avg '+fmt(r.crowded_zone.average):'—'],['Observed occupancy peak (SL time)',peak],['Customers in queue',fmt(r.queue_people)],['Recommended cashiers',fmt(r.recommended_cashiers)],['AI cameras measured',fmt(r.measured_cameras)+' / '+fmt(r.active_cameras)],['Doorway entries',fmt(r.total_entries)],['Doorway exits',fmt(r.total_exits)],['Peak entry hour',r.peak_entry_period||'—'],['Busiest observed shelf',r.busiest_zones[0]||'—']];
     const queue=r.cameras.filter(c=>c.role==='cashier');
     const marks=r.cameras.filter(c=>c.role==='floor'&&c.zones?.length).map(c=>{
       const pol=c.zones.map(z=>{
@@ -113,9 +115,9 @@
       return `<section><b>${esc(c.name)}</b><svg class="srg-zone-map" viewBox="0 0 320 180" role="img" aria-label="Measured shelf activity map">${pol}</svg></section>`;
     }).join('');
 
-    return `<section class="card"><div class="spread"><h2>Live store analytics</h2><div class="row"><button type="button" data-srg-days="1" ${days===1?'class="primary"':''}>Today</button><button type="button" data-srg-days="7" ${days===7?'class="primary"':''}>7 days</button><button type="button" data-srg-print>Print / PDF</button></div></div><small>${esc(r.basis)}</small></section>
+    return `<section class="card"><div class="spread"><h2>Live store analytics</h2><div class="row"><button type="button" data-srg-days="1" ${days===1?'class="primary"':''}>Today</button><button type="button" data-srg-days="7" ${days===7?'class="primary"':''}>7 days</button><button type="button" data-srg-print>Print / PDF</button></div></div><small>${esc(r.basis)} People visible is a sum of camera views, not unique shoppers. Peak uses complete observed five-second windows; cashier recommendation assumes three waiting customers per cashier.</small></section>
     <div class="srg-analysis-grid">${metrics.map(([k,v])=>`<section class="card"><small>${k}</small><h2>${esc(v)}</h2></section>`).join('')}</div>
-    <section class="card"><h2>Camera processing coverage</h2>${r.cameras.map(c=>`<div class="spread srg-analysis-row"><span><b>${esc(c.name)}</b><small> · ${esc(roles[c.role]||c.role)}</small></span><span>${c.fresh?esc(c.coverage)+' · '+fmt(c.observed_seconds/60)+' min observed':'Not currently measured'}</span></div>`).join('')||'<p>No cameras registered.</p>'}</section>
+    <section class="card"><h2>Camera processing coverage</h2>${r.cameras.filter(c=>c.active!==false).map(c=>`<div class="spread srg-analysis-row"><span><b>${esc(c.name)}</b><small> · ${esc(roles[c.role]||c.role)}</small></span><span>${c.fresh?esc(c.coverage)+' · '+fmt(c.observed_seconds/60)+' min observed'+(c.due_samples!=null?' · '+fmt(c.analyzed_samples)+'/'+fmt(c.due_samples)+' samples · '+fmt(c.analysis_delay_s)+'s local delay':''):'Not currently measured'}</span></div>`).join('')||'<p>No cameras registered.</p>'}</section>
     <section class="card"><h2>Cashier queue</h2>${queue.map(c=>`<p><b>${esc(c.name)}:</b> ${c.fresh&&c.queue_now!==null?fmt(c.queue_now)+' people now':'No recent measurement'}<br><small>Drawer class: ${c.capabilities.has_drawer===true?'available':c.fresh?'unverified':'not measured'} · Banknote class: ${c.capabilities.has_cash===true?'available':c.capabilities.has_cash===false?'not available':'not measured'}</small>${c.queue_recommendation_recent?'<br>'+esc(c.queue_recommendation_recent)+' ('+fmt(c.queue_average_recent)+' recent average)':''}</p>`).join('')||'<p>Configure a dedicated cashier and queue zone.</p>'}</section>
     <section class="card"><h2>Hourly doorway traffic</h2>${r.hourly_traffic.map(h=>`<div class="spread srg-analysis-row"><span>${esc(h.period)}</span><span class="srg-traffic-bar" style="--traffic:${Math.max(0,Math.min(100,100*h.entered/Math.max(1,...r.hourly_traffic.map(x=>x.entered))))}%"><span>In: ${fmt(h.entered)} · Out: ${fmt(h.exited)}</span></span></div>`).join('')||'<p>No observed entries or exits yet.</p>'}</section>
     <section class="card"><h2>Shelf activity map</h2><small>Relative hot/cold classification within each camera, based on measured average occupancy. Grey = unclassified.</small><div class="srg-analysis-grid">${marks||'<p>Mark shelf zones to see the activity map.</p>'}</div></section>
@@ -124,7 +126,7 @@
   }
   async function refresh(force=false){
     const target=$('srg-live-analytics');
-    if(!target||busy||(!force&&Date.now()-lastRefresh<12000))return;
+    if(!target||busy||(!force&&Date.now()-lastRefresh<10000))return;
     busy=true;const requestedDays=days;
     try{const r=await api('ai/analytics?days='+requestedDays);if($('srg-live-analytics')&&requestedDays===days){$('srg-live-analytics').innerHTML=renderAnalytics(r);lastRefresh=Date.now();}}
     catch(e){if($('srg-live-analytics'))$('srg-live-analytics').textContent='Live analytics unavailable: '+e.message;}
@@ -158,6 +160,6 @@
     if(e.target.closest('[data-srg-print]'))window.print();
   });
   window.SRGLiveAI={onRender:()=>refresh(true),evidence};
-  setInterval(()=>refresh(),15000);
+  setInterval(()=>refresh(),10000);
   refresh(true);
 })();

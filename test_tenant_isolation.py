@@ -25,7 +25,7 @@ def create_old_db(url):
 
 def copy_test_source(dest):
     dest.mkdir()
-    for name in ('app.py','tenant_schema.py','monitoring.py','vision.py','model_paths.py','rtc_server.py','push_notifications.py','video_tests.py','schema.sql','test_tenant_isolation.py'):
+    for name in ('app.py','ai_live.py','live_selection.py','tenant_schema.py','monitoring.py','vision.py','model_paths.py','rtc_server.py','push_notifications.py','video_tests.py','schema.sql','test_tenant_isolation.py'):
         shutil.copy2(ROOT/name,dest/name)
     (dest/'detectors').mkdir()
     for f in (ROOT/'detectors').glob('*.py'):shutil.copy2(f,dest/'detectors'/f.name)
@@ -116,4 +116,5 @@ if __name__=='__main__':
             subprocess.run([sys.executable,str(dest/'test_tenant_isolation.py'),'--exercise'],cwd=dest,env=env,check=True)
             engine=create_engine('sqlite:///'+str(path))
             with engine.begin() as c:upgrade(c,False);assert inspect(c).get_pk_constraint('srg_cameras')['constrained_columns']==['store_id','id']
+            engine.dispose()
             print('PASS: repeat migration is idempotent on SQLite')

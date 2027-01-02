@@ -1,5 +1,7 @@
 """SmartRetailGuard direct camera connector. Windows Tkinter application."""
 import math
+import os
+from pathlib import Path
 import json
 import queue
 import re
@@ -74,6 +76,15 @@ class App:
         self.host=tk.StringVar(value='smartretailguard-production.up.railway.app');entry(controls,self.host)
         label(controls,'Website device token')
         self.token=tk.StringVar();entry(controls,self.token,True)
+        self.ai_enabled=tk.BooleanVar(value=True)
+        ttk.Checkbutton(controls,text='Native Adaptive AI (GPU)',variable=self.ai_enabled).pack(anchor='w',pady=4)
+        self.ai_status=tk.StringVar(value='AI idle')
+        tk.Label(controls,textvariable=self.ai_status,bg=PANEL,fg=MINT,wraplength=270,justify='left').pack(fill='x')
+        def open_ai_log():
+            path=Path(__file__).resolve().parent/'diagnostics'/'native_adaptive_live.log'
+            if not path.is_file():messagebox.showinfo('AI log','Start AI sharing to create the log.');return
+            os.startfile(str(path))
+        button(controls,'Open AI diagnostic log',open_ai_log).pack(fill='x',pady=2)
         self.sharebtn=button(controls,'Share enabled cameras to website',self.toggle_share,True);self.sharebtn.pack(fill='x',pady=(9,3))
         button(controls,'Disconnect all cameras',self.disconnect).pack(fill='x',pady=3)
         tk.Label(controls,text='Minimize this window safely. Keep the PC powered and online; closing stops sharing.',bg=PANEL,fg=MUTED,wraplength=270,justify='left').pack(fill='x',pady=6)
@@ -264,12 +275,14 @@ class App:
         if c.enabled:c.start()
     def stop_share(self):
         if self.share:self.share.stop.set()
+        self.ai_status.set('AI stopped')
         self.sharebtn.configure(text='Share enabled cameras to website')
     def toggle_share(self):
         if self.active_share():
             self.stop_share();self.status.set('Website sharing stopped. Local cameras remain connected.');return
         if not self.editable():return
         enabled={i:c for i,c in self.cams.items() if c.enabled}
+        if len(enabled)>5:return messagebox.showinfo('Five camera limit','Maximum five enabled cameras. Disable extra feeds before website sharing.')
         if not enabled:return messagebox.showinfo('Cameras','Connect and enable cameras first.')
         if not any(c.buffer.read()[0] is not None and time.monotonic()-c.buffer.read()[1]<3 for c in enabled.values()):return messagebox.showinfo('Cameras','Wait for a visible live camera frame before sharing.')
         try:host=website_host(self.host.get())
@@ -278,7 +291,8 @@ class App:
         if not token:return messagebox.showerror('Device token','Paste the device token from your SmartRetailGuard website.')
         if not messagebox.askyesno('Confirm authorized sharing',f'Share {len(enabled)} enabled camera(s) with {host}? Only proceed with the store owner’s authorization.'):return
         self.last_share_failure=None
-        self.share=Share(host,token,enabled,lambda msg:self.events.put((None,'share',msg)))
+        self.ai_status.set('AI waiting for registration' if self.ai_enabled.get() else 'AI disabled')
+        self.share=Share(host,token,enabled,lambda msg:self.events.put((None,'share',msg)),ai=self.ai_enabled.get(),ai_report=lambda msg:self.events.put((None,'ai',msg)))
         self.share.start();self.token.set('');self.sharebtn.configure(text='Stop website sharing');self.status.set('Registering cameras with your website…')
     def disconnect(self):
         if self.busy is not None:self.cancel()
@@ -319,6 +333,7 @@ class App:
             stop,kind,val=self.events.get_nowait()
             if stop is None:
                 if kind=='share' and not (self.share and self.share.failure):self.status.set(val)
+                if kind=='ai' and self.active_share():self.ai_status.set(val)
                 continue
             if stop is not self.busy:continue
             if kind=='ports_interim':

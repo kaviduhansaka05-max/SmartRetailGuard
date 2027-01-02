@@ -140,23 +140,26 @@ class CloudTests(unittest.TestCase):
         with Image.open(io.BytesIO(base64.b64decode(encode(img)))) as result:self.assertEqual(result.size,(1280,720))
     def test_split_payload(self):
         self.assertEqual([len(b) for b in batches({str(i):'x'*1900000 for i in range(5)})],[2,2,1])
-    def test_share_with_19_cameras_and_registration(self):
-        sources={str(i):Camera(str(i),f'Camera {i}','RTSP',{'Sub stream':'rtsp://dummy'}) for i in range(19)}
+    def test_five_camera_limit_and_registration(self):
+        sources={str(i):Camera(str(i),f'Camera {i}','RTSP',{'Sub stream':'rtsp://dummy'}) for i in range(6)}
         for c in sources.values():c.buffer.publish(Image.new('RGB',(64,48),'white'))
-        calls=[];groups=[];stop=threading.Event()
+        with self.assertRaises(ValueError):
+            Share('127.0.0.1:8766','fixture',sources,lambda *_:None)
+        sources.pop('5')
+        calls=[];groups=[];done=threading.Event()
         def receiver(host,token,path,obj):
             self.assertEqual(token,'fixture')
             if path=='/api/ingest-batch':
-                self.assertTrue(1<=len(obj['frames'])<=16)
-                self.assertTrue(all(i in [o['camera_id'] for p,o in calls if p=='/api/register'] for i in obj['frames']))
+                self.assertEqual(set(obj['frames']),set(sources))
+                self.assertEqual(calls[0][0],'/api/live-cameras')
+                done.set()
             calls.append((path,obj))
-            if sum(len(o['frames']) for p,o in calls if p=='/api/ingest-batch')==19:stop.set()
         share=Share('127.0.0.1:8766','fixture',sources,lambda *_:None,post_fn=receiver,
                     relay_fn=lambda h,t,m,s,r:groups.append(list(m)))
-        share.start();self.assertTrue(stop.wait(3));share.stop.set();share.thread.join(2)
+        share.start();self.assertTrue(done.wait(3));share.stop.set();share.thread.join(2)
         for th in share.rtc:th.join(2)
-        self.assertEqual([len(g) for g in groups],[16,3])
-        self.assertEqual(sum(c.sent for c in sources.values()),19)
+        self.assertEqual([len(g) for g in groups],[5])
+        self.assertEqual(len(calls[0][1]['cameras']),5)
     def test_token_rejection_stops(self):
         share=Share('127.0.0.1:8766','fixture',{'a':Camera('a','A','RTSP',{'Sub stream':'x'})},
                     lambda *_:None,post_fn=lambda *_:(_ for _ in ()).throw(HttpStatus(401)))

@@ -147,12 +147,12 @@ function showCameraSetup(){
  show('Connect camera',`
  <p>Connect your existing CCTV system using the SmartRetailGuard Universal Connector.</p>
 
- <h3>1. Download Universal Connector V4</h3>
+ <h3>1. Download Universal Connector · Native Adaptive</h3>
  <p>One connector for RTSP, ONVIF, Hikvision, HiLook and supported legacy DVR systems.</p>
 
- <a class="btn primary" href="/download" download="SmartRetailGuard_Universal_Connector_V4.zip">Download Universal Connector V4</a>
+ <a class="btn primary" href="/download" download="SmartRetailGuard_Universal_Connector_NativeAdaptive.zip">Download Universal Connector · Native Adaptive</a>
 
- <p>Extract the downloaded ZIP file and double-click <b>Start.cmd</b>.</p>
+ <p>Extract the downloaded ZIP file and double-click <b>Start.cmd</b>. Enable at most five cameras and configure AI roles and zones on this website. AI needs the existing local GPU environment and models.</p>
 
  <hr>
  <h3>2. Detect and connect your cameras</h3>

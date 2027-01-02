@@ -56,3 +56,10 @@ third_party/
 
 # Website connector download
 !Connector.zip
+
+/SmartRetailGuard-AI/
+
+# Local edge worker generated artifacts
+**/engine_cache/
+**/diagnostics/
+*.engine

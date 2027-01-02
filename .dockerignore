@@ -58,3 +58,10 @@ third_party/
 
 # Website connector download
 !Connector.zip
+
+SmartRetailGuard-AI/
+
+**/engine_cache/
+**/diagnostics/
+**/*.engine
+Universal_Connector/native_adaptive/
