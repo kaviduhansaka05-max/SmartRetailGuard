@@ -9,6 +9,7 @@ class TurnTests(unittest.TestCase):
    calls.append((request.full_url,timeout))
    self.assertIn('/key-id/credentials/generate-ice-servers',request.full_url)
    self.assertEqual(request.get_header('Authorization'),'Bearer server-secret')
+   self.assertEqual(request.get_header('User-agent'),'SmartRetailGuard/1.0')
    return io.BytesIO(json.dumps(FAKE).encode())
   with patch.dict(os.environ,{'CF_TURN_KEY_ID':'key-id','CF_TURN_KEY_TOKEN':'server-secret','CF_TURN_ALLOWED_STORE_IDS':'7'},clear=True):
    p=ManagedTurn(opener)

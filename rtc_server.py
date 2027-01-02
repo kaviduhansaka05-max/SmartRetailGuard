@@ -61,9 +61,10 @@ def install(app, hosted, registered):
     def rtc_status():
         body()
         ice,turn_status=ice_servers()
+        ids=registered()
         with lock:
             clean()
-            return {'available': sorted(i for shop,i in available if shop==g.store_id), 'connected':sorted(i for shop,i in connected if shop==g.store_id), 'iceServers': ice, 'turnConfigured':turn_configured(ice), 'turnStatus':turn_status, 'storeId':str(g.store_id), 'hosted':hosted, 'transportVersion':'focus-turn-v2'}
+            return {'available': sorted(i for shop,i in available if shop==g.store_id and i in ids), 'connected':sorted(i for shop,i in connected if shop==g.store_id and i in ids), 'registered':sorted(ids), 'iceServers': ice, 'turnConfigured':turn_configured(ice), 'turnStatus':turn_status, 'storeId':str(g.store_id), 'hosted':hosted, 'transportVersion':'final-live-v4'}
     @app.post('/rtc/offer')
     def rtc_offer():
         d = body()
@@ -72,6 +73,8 @@ def install(app, hosted, registered):
             abort(404)
         offer = sdp(d, 'offer')
         profile=d.get('profile','focus')
+        mode=d.get('iceMode','full')
+        if mode not in ('direct','full'):abort(400)
         if profile not in ('focus','preview'):abort(400)
         with lock:
             clean()
@@ -81,7 +84,7 @@ def install(app, hosted, registered):
                 abort(429)
             sid = secrets.token_urlsafe(24)
             sessions[sid] = dict(shop=g.store_id,camera=camera, offer=offer, expires=time.monotonic()+SESSION_TTL,
-                                 status='pending', connector=None, claimed_at=0, profile=profile)
+                                 status='pending', connector=None, claimed_at=0, profile=profile, ice_mode=mode, switchable=False, revision=0, applied=0)
             return {'id': sid}
     @app.post('/rtc/answer')
     def rtc_answer():
@@ -89,6 +92,8 @@ def install(app, hosted, registered):
         sid = d.get('id')
         if not isinstance(sid, str):
             abort(400)
+        target=d.get('switchCamera')
+        if target is not None and (not isinstance(target,str) or target not in registered()):abort(404)
         with lock:
             clean()
             s = sessions.get(sid)
@@ -97,8 +102,17 @@ def install(app, hosted, registered):
             if 'profile' in d:
                 if d['profile'] not in ('focus','preview'):abort(400)
                 s['profile']=d['profile']
+            if target is not None:
+                if not s['switchable'] or s['status']!='answered':abort(409)
+                if available.get((g.store_id,target),(None,0))[0]!=s['connector']:abort(409)
+                if s['camera']!=target:
+                    s['camera']=target
+                    s['revision']+=1
             s['expires'] = time.monotonic()+SESSION_TTL
-            return {'status': s['status'], 'sdp': None if d.get('lease') is True else s.get('answer')}
+            result={'status': s['status'], 'sdp': None if d.get('lease') is True else s.get('answer')}
+            if s['switchable']:
+                result.update(switchable=True,camera=s['camera'],revision=s['revision'],applied=s['applied'])
+            return result
     @app.post('/rtc/close')
     def rtc_close():
         d = body()
@@ -131,21 +145,33 @@ def install(app, hosted, registered):
                     available[key]=(connector,time.monotonic()+HEARTBEAT_TTL)
                 elif available.get(key,(None,0))[0]==connector:
                     available.pop(key,None)
-            offers, active, profiles = [], [], {}
+            # A complete poll is the connector's current inventory, not a delta.
+            for inventory in (connected,available):
+                for key,(owner,_) in list(inventory.items()):
+                    if key[0]==g.store_id and owner==connector and key[1] not in allowed:
+                        inventory.pop(key,None)
+            offers, active, profiles, targets = [], [], {}, {}
+            applied=d.get('switchApplied',{})
+            if not isinstance(applied,dict):abort(400)
             for sid, s in sessions.items():
                 if s['shop'] != g.store_id or s['camera'] not in allowed:
                     continue
                 now=time.monotonic()
                 if s['camera'] in fresh and (s['status']=='pending' or (s['status']=='claimed' and s['connector']!=connector and now-s['claimed_at']>35)):
                     s['status'], s['connector'], s['claimed_at'] = 'claimed', connector, now
+                    s['switchable']=d.get('switchCapable') is True
                 if s['connector'] == connector and s['status'] in ('claimed','answered'):
                     active.append(sid)
                     profiles[sid]=s.get("profile","focus")
+                    if s['switchable']:
+                        ack=applied.get(sid)
+                        if type(ack) is int and ack==s['revision']:s['applied']=ack
+                        targets[sid]={'camera':s['camera'],'revision':s['revision']}
                     # Redeliver a claimed offer until an answer is recorded. Sender deduplicates by id.
                     if s['status']=='claimed':
-                        offers.append({'id':sid, 'camera':s['camera'], 'sdp':s['offer'],'profile':s.get('profile','focus')})
+                        offers.append({'id':sid, 'camera':s['camera'], 'sdp':s['offer'],'profile':s.get('profile','focus'),'iceMode':s['ice_mode']})
         ice,turn_status=ice_servers()
-        return {'offers':offers, 'active':active, 'profiles':profiles, 'iceServers':connector_ice(ice), 'turnStatus':turn_status}
+        return {'offers':offers, 'active':active, 'profiles':profiles, 'targets':targets,'registered':sorted(allowed), 'iceServers':connector_ice(ice), 'turnStatus':turn_status}
     @app.post('/api/rtc/answer')
     def rtc_answer_post():
         d = body()

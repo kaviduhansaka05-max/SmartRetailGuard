@@ -92,41 +92,48 @@ def relay(host, token, sources, stop, report):
             self.next = self.start
             self.last_pts = -1
             self.last_stamp = -1
+            self.revision=0
+            self.applied=0
+        def switch(self,source,revision):
+            if revision>self.revision:
+                self.source=source
+                self.revision=revision
+                self.last_stamp=-1
         async def recv(self):
             if stop.is_set() or self.readyState != 'live':
                 raise MediaStreamError
             await asyncio.sleep(max(0,self.next-time.monotonic()))
-            # Do not encode the same capture repeatedly to claim a higher FPS.
+            # A source switch must not acknowledge a frame from the old camera.
             deadline = time.monotonic() + 15
             while not stop.is_set() and self.readyState == 'live':
+                revision=self.revision
                 im, stamp = self.source.read()
-                if im is not None and stamp != self.last_stamp and time.monotonic()-stamp < 4:
-                    break
-                if time.monotonic() >= deadline:
-                    raise MediaStreamError
-                await asyncio.sleep(.005)
-            else:
-                raise MediaStreamError
-            self.last_stamp = stamp
-            fps,size=stream_budget(self.profile)
-            self.next = max(self.next + 1/fps, time.monotonic())
-            def convert():
-                # Shared capture images are immutable. Resize only if required.
-                crop=im
-                if crop.width>size[0] or crop.height>size[1]:
-                    crop=im.copy()
-                    crop.thumbnail(size)
-                w,h=crop.size
-                if w%2 or h%2:
-                    crop=crop.crop((0,0,w-w%2,h-h%2))
-                return VideoFrame.from_image(crop)
-            frame = await asyncio.to_thread(convert)
-            self.last_pts = max(self.last_pts+1, int((time.monotonic()-self.start)*90000))
-            frame.pts, frame.time_base = self.last_pts, Fraction(1,90000)
-            return frame
+                if im is None or stamp==self.last_stamp or time.monotonic()-stamp>=4:
+                    if time.monotonic()>=deadline:raise MediaStreamError
+                    await asyncio.sleep(.01)
+                    continue
+                fps,size=stream_budget(self.profile)
+                def convert():
+                    crop=im
+                    if crop.width>size[0] or crop.height>size[1]:
+                        crop=im.copy()
+                        crop.thumbnail(size)
+                    w,h=crop.size
+                    if w%2 or h%2:crop=crop.crop((0,0,w-w%2,h-h%2))
+                    return VideoFrame.from_image(crop)
+                frame=await asyncio.to_thread(convert)
+                if self.revision!=revision:continue
+                self.last_stamp=stamp
+                self.next=max(self.next+1/fps,time.monotonic())
+                self.last_pts=max(self.last_pts+1,int((time.monotonic()-self.start)*90000))
+                frame.pts,frame.time_base=self.last_pts,Fraction(1,90000)
+                self.applied=revision
+                return frame
+            raise MediaStreamError
 
     async def main():
         peers, jobs, tracks = {}, {}, {}
+        cleaning=set()
         # Heartbeats cannot be queued behind encoding or concurrent ICE jobs.
         loop=asyncio.get_running_loop()
         heartbeat_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='srg-heartbeat')
@@ -137,6 +144,8 @@ def relay(host, token, sources, stop, report):
             sid=offer['id']
             pc=None
             try:
+                # The browser's direct-first attempt must not wait on TURN at the sender.
+                if offer.get('iceMode')=='direct':ice=[x for x in ice if 'username' not in x]
                 pc=RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**x) for x in ice]))
                 peers[sid]=pc
                 @pc.on('connectionstatechange')
@@ -146,45 +155,64 @@ def relay(host, token, sources, stop, report):
                 track=CameraTrack(sources[offer['camera']],offer.get('profile','focus'))
                 tracks[sid]=track
                 pc.addTrack(track)
-                await pc.setLocalDescription(await pc.createAnswer())
+                await asyncio.wait_for(pc.setLocalDescription(await pc.createAnswer()),timeout=32)
                 if stop.is_set():
                     return
                 await signal('/api/rtc/answer',{'id':sid,'connector':connector,'sdp':pc.localDescription.sdp})
             except Exception as e:
                 report('WebRTC negotiation failed: '+type(e).__name__+'; reconnecting.')
                 safe_log('negotiation failed '+type(e).__name__)
-                if pc is not None:await pc.close()
+                if pc is not None:
+                    try:await asyncio.wait_for(pc.close(),timeout=5)
+                    except Exception:pass
                 try: await signal('/api/rtc/answer',{'id':sid,'connector':connector,'failed':True})
                 except Exception: pass
+        def retire(sid):
+            # Never await an ICE negotiation or ICE shutdown in the heartbeat loop.
+            task=jobs.pop(sid,None)
+            pc=peers.pop(sid,None)
+            tracks.pop(sid,None)
+            async def dispose():
+                if task:
+                    if not task.done():task.cancel()
+                    await asyncio.gather(task,return_exceptions=True)
+                if pc:
+                    try:await asyncio.wait_for(pc.close(),timeout=5)
+                    except Exception:pass
+            if task or pc:
+                cleanup=asyncio.create_task(dispose())
+                cleaning.add(cleanup)
+                cleanup.add_done_callback(cleaning.discard)
         failures=0
         failure_started=None
         last_log=0
         try:
             while not stop.is_set():
                 try:
-                    ready=[i for i,s in sources.items() if time.monotonic()-s.read()[1]<3]
+                    ready=[]
+                    for i,source in sources.items():
+                        frame,stamp=source.read()
+                        if frame is not None and time.monotonic()-stamp<3:ready.append(i)
                     # Report all selected IDs even when capture is temporarily stale.
                     # The server uses ready separately for availability, not session leases.
-                    result=await signal('/api/rtc/poll',{'connector':connector,'cameras':list(sources),'ready':ready},heartbeat=True)
+                    result=await signal('/api/rtc/poll',{'connector':connector,'cameras':list(sources),'ready':ready,'switchCapable':True,'switchApplied':{sid:t.applied for sid,t in tracks.items()}},heartbeat=True)
                     now=time.monotonic()
                     if failures or now-last_log>=15:
                         msg=f'WebRTC heartbeat OK | {len(ready)}/{len(sources)} camera feeds fresh | {len(peers)} peers | TURN '+('configured' if any('username' in x for x in result.get('iceServers',[])) else 'not configured')
-                        report(msg);safe_log(msg);last_log=now
+                        report(msg);safe_log(msg+' | fresh camera slots '+','.join(str(j+1) for j,i in enumerate(sources) if i in ready));last_log=now
                     failures=0
                     failure_started=None
                     active=set(result['active'])
                     for sid,profile in result.get('profiles',{}).items():
                         if sid in tracks and profile in ('focus','preview'):tracks[sid].profile=profile
-                    for sid, pc in list(peers.items()):
-                        if sid not in active or pc.connectionState in ('failed','closed'):
-                            task=jobs.pop(sid,None)
-                            if task and not task.done(): task.cancel()
-                            if task: await asyncio.gather(task,return_exceptions=True)
-                            await pc.close()
-                            peers.pop(sid,None)
-                            tracks.pop(sid,None)
-                    for sid, task in list(jobs.items()):
-                        if task.done() and sid not in peers:
+                    for sid, target in result.get('targets',{}).items():
+                        if sid in tracks and target['camera'] in sources:
+                            tracks[sid].switch(sources[target['camera']],target['revision'])
+                    for sid in set(peers)|set(jobs):
+                        pc=peers.get(sid)
+                        if sid not in active or (pc and pc.connectionState in ('failed','closed')):
+                            retire(sid)
+                        elif sid in jobs and jobs[sid].done():
                             jobs.pop(sid,None)
                     for offer in result['offers']:
                         sid=offer['id']
@@ -203,18 +231,16 @@ def relay(host, token, sources, stop, report):
                         failure_started=time.monotonic()
                         report('WebRTC signaling unavailable; retaining existing streams while reconnecting.')
                     if failures>=3 and time.monotonic()-failure_started>=SIGNAL_GRACE_SECONDS:
-                        for task in jobs.values():task.cancel()
-                        await asyncio.gather(*jobs.values(),return_exceptions=True)
-                        await asyncio.gather(*(p.close() for p in peers.values()),return_exceptions=True)
-                        jobs.clear();peers.clear();tracks.clear()
+                        for sid in set(jobs)|set(peers):retire(sid)
                 await asyncio.sleep(SIGNAL_POLL_INTERVAL if failures==0 else 1)
         finally:
-            for task in jobs.values():task.cancel()
-            await asyncio.gather(*jobs.values(),return_exceptions=True)
-            await asyncio.gather(*(p.close() for p in peers.values()),return_exceptions=True)
+            for sid in set(jobs)|set(peers):retire(sid)
             try:await signal('/api/rtc/stop',{'connector':connector,'cameras':list(sources)},heartbeat=True)
             except Exception:pass
+            if cleaning:
+                try:await asyncio.wait_for(asyncio.gather(*cleaning,return_exceptions=True),timeout=6)
+                except asyncio.TimeoutError:pass
             heartbeat_pool.shutdown(wait=False,cancel_futures=True)
             answer_pool.shutdown(wait=False,cancel_futures=True)
     try:asyncio.run(main())
-    except Exception as e:report('WebRTC stopped: '+type(e).__name__+'; restart sharing.');safe_log('relay stopped '+type(e).__name__)
+    except Exception as e:report('WebRTC interrupted: '+type(e).__name__+'; reconnecting automatically.');safe_log('relay stopped '+type(e).__name__)

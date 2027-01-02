@@ -86,6 +86,45 @@ class SignalingTests(unittest.TestCase):
         self.assertEqual(self.poll()['profiles'][sid],'focus')
         self.assertEqual(self.poll()['offers'],[])
         with self.assertRaises(Abort):self.call('/rtc/answer',dict(id=sid,profile='invalid'))
+    def test_all_five_mobile_switches_reuse_session(self):
+        self.ids={'cam'+str(i) for i in range(1,6)}
+        def poll(applied=None):
+            return self.call('/api/rtc/poll',dict(connector=self.connector,cameras=sorted(self.ids),ready=sorted(self.ids),switchCapable=True,switchApplied=applied or {}))
+        poll();sid=self.offer('cam1')
+        self.assertEqual(poll()['offers'][0]['id'],sid)
+        self.call('/api/rtc/answer',dict(id=sid,connector=self.connector,sdp=ANSWER))
+        for version,cam in enumerate(['cam2','cam3','cam4','cam5','cam1'],1):
+            switched=self.call('/rtc/answer',dict(id=sid,lease=True,switchCamera=cam))
+            self.assertEqual(switched['revision'],version)
+            self.assertEqual(switched['applied'],version-1)
+            r=poll()
+            self.assertEqual(r['targets'][sid],dict(camera=cam,revision=version))
+            self.assertEqual(r['active'],[sid])
+            self.assertEqual(r['offers'],[])
+            poll({sid:version-1})
+            self.assertEqual(self.call('/rtc/answer',dict(id=sid,lease=True))['applied'],version-1)
+            poll({sid:version})
+            self.assertEqual(self.call('/rtc/answer',dict(id=sid,lease=True))['applied'],version)
+            self.assertEqual(len(self.call('/rtc/status',{})['connected']),5)
+    def test_switch_requires_same_connector_and_fresh_camera(self):
+        self.call('/api/rtc/poll',dict(connector=self.connector,cameras=['cam1'],switchCapable=True))
+        self.call('/api/rtc/poll',dict(connector='b'*24,cameras=['cam2'],switchCapable=True))
+        sid=self.offer()
+        self.call('/api/rtc/poll',dict(connector=self.connector,cameras=['cam1'],switchCapable=True))
+        self.call('/api/rtc/answer',dict(id=sid,connector=self.connector,sdp=ANSWER))
+        with self.assertRaises(Abort):self.call('/rtc/answer',dict(id=sid,switchCamera='cam2'))
+        with self.assertRaises(Abort):self.call('/rtc/answer',dict(id=sid,switchCamera='other'))
+        self.assertEqual(self.call('/rtc/answer',dict(id=sid,switchCamera='cam1'),2)['status'],'expired')
+    def test_direct_mode_and_inventory_replacement(self):
+        self.poll()
+        sid=self.call('/rtc/offer',dict(camera='cam1',sdp=OFFER,iceMode='direct'))['id']
+        self.assertEqual(self.poll()['offers'][0]['iceMode'],'direct')
+        self.call('/api/rtc/poll',dict(connector=self.connector,cameras=['cam2'],ready=['cam2']))
+        self.assertEqual(self.call('/rtc/status',{})['connected'],['cam2'])
+    def test_legacy_connector_no_switch(self):
+        self.poll();sid=self.offer();self.poll()
+        self.call('/api/rtc/answer',dict(id=sid,connector=self.connector,sdp=ANSWER))
+        with self.assertRaises(Abort):self.call('/rtc/answer',dict(id=sid,switchCamera='cam2'))
     def test_session_timeout_and_legacy_poll(self):
         self.poll();sid=self.offer();self.poll()
         self.clock+=89

@@ -74,6 +74,6 @@ def connector_ice(servers):
         if isinstance(urls,str):urls=[urls]
         if 'username' not in server:
             result.append(dict(server));continue
-        order=sorted(urls,key=lambda u: 0 if (u.startswith('turns:') and ':443' in u if mode=='tls' else u.startswith('turn:') and 'transport=udp' in u) else 1)
+        order=sorted(dict.fromkeys(urls),key=lambda u: 0 if (u.startswith('turns:') and ':443' in u if mode=='tls' else u.startswith('turn:') and 'transport=udp' in u) else 1)
         result.append(dict(server,urls=order))
     return result

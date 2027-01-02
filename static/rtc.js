@@ -4,7 +4,7 @@
  const MAX_PEERS = 5; // Current validated SmartRetailGuard camera limit.
  const START_INTERVAL = 650;
  let lastStart = 0;
- let iceServers = [], available = new Set(), connected = new Set(), statusTime=0, statusBusy=false, lastStatus=0, turnConfigured=false, turnStatus="checking", storeId=null, hosted=false;
+ let iceServers = [], registered = new Set(), available = new Set(), connected = new Set(), statusTime=0, statusBusy=false, lastStatus=0, turnConfigured=false, turnStatus="checking", storeId=null, hosted=false, serverVersion=null, lastTarget="";
  const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
  async function post(path, body) {
    const ctrl=new AbortController(), timeout=setTimeout(()=>ctrl.abort(),8000);
@@ -61,18 +61,56 @@
      });
    }
    if(p.video.parentElement!==img.parentElement)img.after(p.video);
-   p.video.hidden=!p.playing;
-   img.hidden=p.playing;
-   if(p.playing){img.dataset.rtc='1';delete img.dataset.rtcReason;}else delete img.dataset.rtc;
+   p.video.hidden=!p.playing||!!p.switching;
+   img.hidden=p.playing&&!p.switching;
+   if(p.playing&&!p.switching){img.dataset.rtc='1';delete img.dataset.rtcReason;}else delete img.dataset.rtc;
    if(p.video.paused)p.video.play().catch(()=>{});
  }
- async function gather(pc) {
+ // Desktop first attempts the direct LAN/STUN route without waiting on every TURN URL.
+ // If it fails, alternate with all configured ICE servers. Mobile stays on the
+ // already working full ICE configuration; remote desktop can use TURN too.
+ function iceForAttempt(servers, directOnly) {
+   if(!directOnly)return servers.map(entry=>{
+     const urls=[...new Set(Array.isArray(entry.urls)?entry.urls:[entry.urls])].filter(u=>typeof u==='string');
+     if(!entry.username)return {...entry,urls:urls.slice(0,1)};
+     // Prefer one UDP route and one TCP/TLS fallback, rather than allocating
+     // several equivalent Cloudflare endpoints for every camera at once.
+     if(!urls.every(u=>u.includes('turn.cloudflare.com')))return {...entry,urls};
+     const udp=urls.find(u=>/turn:.*:3478.*transport=udp/i.test(u))||urls.find(u=>/^turn:.*transport=udp/i.test(u));
+     const tcp=urls.find(u=>/^turns:.*:443/i.test(u))||urls.find(u=>/^turns:/i.test(u))||urls.find(u=>/transport=tcp/i.test(u));
+     const chosen=[udp,tcp].filter(Boolean);
+     return {...entry,urls:chosen.length?chosen:urls};
+   });
+   return servers.flatMap(entry=>{
+     const urls=(Array.isArray(entry.urls)?entry.urls:[entry.urls]).filter(u=>typeof u==='string'&&/^stuns?:/i.test(u));
+     return urls.length?[{urls}]:[];
+   });
+ }
+ function directAttemptFor(desktop, configured, failedCount) {
+   return desktop&&configured&&failedCount%2===0;
+ }
+ function hasCandidate(pc, types='host|srflx|prflx|relay') {
+   return new RegExp('^a=candidate:.*\\btyp ('+types+')\\b','m').test(pc.localDescription?.sdp||'');
+ }
+ async function gather(pc, desktop, directOnly) {
    if(pc.iceGatheringState==='complete')return;
    await new Promise((resolve,reject)=>{
-     const cleanup=()=>{clearTimeout(t);pc.removeEventListener('icegatheringstatechange',check);};
-     const check=()=>{if(pc.iceGatheringState==='complete'){cleanup();resolve();}};
-     const t=setTimeout(()=>{cleanup();reject(Error('ICE gathering timeout'));},25000);
-     pc.addEventListener('icegatheringstatechange',check);check();
+     let early=null;
+     const cleanup=()=>{clearTimeout(t);clearTimeout(early);pc.removeEventListener('icegatheringstatechange',check);pc.removeEventListener('icecandidate',check);};
+     const check=()=>{
+       if(pc.iceGatheringState==='complete'){cleanup();resolve();return;}
+       // Non-trickle signaling: once a relay exists, send it with gathered
+       // candidates instead of waiting for an unreachable alternate TURN URL.
+       if(!directOnly&&hasCandidate(pc,'relay')&&early===null)
+         early=setTimeout(()=>{cleanup();resolve();},500);
+     };
+     const t=setTimeout(()=>{
+       cleanup();
+       if(hasCandidate(pc,directOnly?'host|srflx|prflx':'relay|srflx|prflx') || (desktop&&hasCandidate(pc)))resolve();
+       else reject(Error('ICE gathering timeout'));
+     },directOnly?2500:18000);
+     pc.addEventListener('icegatheringstatechange',check);
+     pc.addEventListener('icecandidate',check);check();
    });
  }
  function profileFor(id){
@@ -80,8 +118,10 @@
    return card&&!card.classList.contains('is-focused')?'preview':'focus';
  }
  async function start(id) {
-   const pc=new RTCPeerConnection({iceServers});
-   const p={id,pc,closed:false,playing:false,started:Date.now(),lastVisible:Date.now(),lastLease:0,leaseBusy:false,route:'',profile:profileFor(id),statsBusy:false,statsTime:0,disconnectSince:0};
+   const desktop=!window.matchMedia('(max-width: 800px)').matches;
+   const directOnly=directAttemptFor(desktop,turnConfigured,failures.get(id)||0);
+   const pc=new RTCPeerConnection({iceServers:iceForAttempt(iceServers,directOnly)});
+   const p={id,pc,iceMode:directOnly?'direct-first':'full ICE',closed:false,playing:false,started:Date.now(),lastVisible:Date.now(),lastLease:0,leaseBusy:false,route:'',profile:profileFor(id),statsBusy:false,statsTime:0,disconnectSince:0};
    peers.set(id,p);
    reasons.set(id,'connecting WebRTC');
    waiting(id,'Connecting WebRTC…');
@@ -99,9 +139,9 @@
    try {
      pc.addTransceiver('video',{direction:'recvonly'});
      await pc.setLocalDescription(await pc.createOffer());
-     await gather(pc);
+     await gather(pc,desktop,directOnly);
      if(p.closed)return;
-     const offer=await post('/rtc/offer',{camera:id,sdp:pc.localDescription.sdp,profile:p.profile});
+     const offer=await post('/rtc/offer',{camera:id,sdp:pc.localDescription.sdp,profile:p.profile,iceMode:directOnly?'direct':'full'});
      p.sid=offer.id;
      if(p.closed){post('/rtc/close',{id:p.sid}).catch(()=>{});return;}
      let errors=0;
@@ -112,7 +152,7 @@
        catch(e){if(++errors>=3)throw e;await pause(1200);continue;}
        if(a.status==='answered'){
          if(!p.closed)await pc.setRemoteDescription({type:'answer',sdp:a.sdp});
-         p.lastLease=Date.now();p.answered=true;return;
+         p.lastLease=Date.now();p.answered=true;p.switchable=!!a.switchable;return;
        }
        if(['failed','expired'].includes(a.status))throw Error(a.status);
        await pause(1000);
@@ -122,13 +162,57 @@
  }
  function lease(p) {
    const profile=profileFor(p.id);
-   if(!p.answered||p.leaseBusy||(profile===p.profile&&Date.now()-p.lastLease<12000))return;
+   if(!p.answered||p.switching||p.leaseBusy||(profile===p.profile&&Date.now()-p.lastLease<12000))return;
    p.leaseBusy=true;
    post('/rtc/answer',{id:p.sid,lease:true,profile}).then(r=>{
      if(r.status!=='answered')close(p,true,'session expired');
      else {p.lastLease=Date.now();p.profile=profile;}
    }).catch(()=>{if(Date.now()-p.lastLease>75000)close(p,true,'signaling interrupted');})
    .finally(()=>p.leaseBusy=false);
+ }
+ async function switchPeer(p,id){
+   const old=p.id;
+   peers.delete(old);
+   p.id=id;
+   peers.set(id,p);
+   p.switching={started:Date.now()};
+   p.profile='focus';
+   p.previousFrames=null;
+   if(p.video)p.video.hidden=true;
+   waiting(id,'Switching camera…');
+   mount(p,elements(id));
+   try {
+     const first=await post('/rtc/answer',{id:p.sid,lease:true,profile:'focus',switchCamera:id});
+     if(p.closed)return;
+     if(first.status!=='answered'||first.camera!==id||!first.switchable)throw Error('switch unavailable');
+     const rev=first.revision;
+     let state=first;
+     const deadline=Date.now()+14000;
+     while(state.applied!==rev&&Date.now()<deadline){
+       await pause(500);
+       if(p.closed)return;
+       state=await post('/rtc/answer',{id:p.sid,lease:true});
+       if(state.status!=='answered'||state.camera!==id||state.revision!==rev)throw Error('switch interrupted');
+     }
+     if(state.applied!==rev)throw Error('camera switch timeout');
+     // The sender confirms a fresh frame from the target; allow the short
+     // decoder/jitter buffer to drain before revealing the new camera.
+     await pause(750);
+     if(p.closed)return;
+     p.switching=null;
+     p.lastLease=Date.now();p.lastFrame=Date.now();p.previousFrames=null;
+     failures.delete(id);retry.delete(id);reasons.delete(id);
+     mount(p,elements(id));
+     label(id,videoLabel(p,p.displayFps));
+   }catch{
+     if(!p.closed){
+       close(p,false);
+       statusTime=0;
+       retry.set(id,Date.now()+500);
+       reasons.set(id,'opening new camera connection');
+       waiting(id,'Opening camera connection…');
+     }
+   }
  }
  async function updateRoute(p){
    if(p.closed||p.statsBusy||Date.now()-p.statsTime<4000)return;
@@ -165,15 +249,29 @@
    const images=[...document.querySelectorAll('[data-cam]')];
    if(!images.length){for(const p of [...peers.values()])close(p);return;}
    const now=Date.now();
+   const target=images.map(im=>im.dataset.cam).join('|');
+   if(target!==lastTarget){lastTarget=target;statusTime=0;}
    if(!statusBusy&&now-statusTime>5000){
      statusBusy=true;statusTime=now;
-     post('/rtc/status',{}).then(r=>{available=new Set(r.available||[]);connected=new Set(r.connected||r.available||[]);iceServers=r.iceServers||[];turnConfigured=!!r.turnConfigured;turnStatus=r.turnStatus||"unknown";storeId=r.storeId||null;hosted=!!r.hosted;lastStatus=Date.now();}).catch(()=>{if(Date.now()-lastStatus>45000){available=new Set();connected=new Set();}}).finally(()=>statusBusy=false);
+     post('/rtc/status',{}).then(r=>{if(storeId!==null&&r.storeId!==storeId){for(const p of [...peers.values()])close(p);retry.clear();failures.clear();}registered=new Set(r.registered||r.connected||[]);available=new Set(r.available||[]);connected=new Set(r.connected||r.available||[]);serverVersion=r.transportVersion||null;iceServers=r.iceServers||[];turnConfigured=!!r.turnConfigured;turnStatus=r.turnStatus||"unknown";storeId=r.storeId||null;hosted=!!r.hosted;lastStatus=Date.now();}).catch(()=>{}).finally(()=>statusBusy=false);
+   }
+   const summary=document.querySelector?.('.live-summary strong');
+   if(summary&&hosted&&lastStatus){
+     summary.textContent=now-lastStatus>45000?'Connection status unavailable · retrying':connected.size+'/'+registered.size+' cameras sharing · '+available.size+' ready';
    }
    const all=new Map(images.map(im=>[im.dataset.cam,im]));
    const onscreen=new Map(images.filter(visible).map(im=>[im.dataset.cam,im]));
    // Small grids keep all their camera streams, even during scrolling.
    // Large grids prioritize visible tiles and retain spare capacity for existing streams.
    const shown=all.size<=MAX_PEERS?all:new Map([...onscreen].slice(0,MAX_PEERS));
+   // A mobile user has exactly one active video. Reuse its working peer
+   // on the same connector instead of allocating new ICE/TURN on every tap.
+   if(window.matchMedia('(max-width: 800px)').matches&&shown.size===1&&peers.size===1&&!document.hidden){
+     const id=shown.keys().next().value,p=peers.values().next().value;
+     if(p.id!==id&&p.playing&&p.answered&&p.switchable&&!p.switching&&available.has(id)&&now-lastStatus<20000){
+       switchPeer(p,id);
+     }
+   }
    for(const p of [...peers.values()]){
      const img=shown.get(p.id);
      if(!img){
@@ -182,6 +280,7 @@
      }
      p.lastVisible=now;
      mount(p,img);lease(p);
+     if(p.switching){waiting(p.id,'Switching camera…');if(now-p.switching.started>22000)close(p,true,'camera switch timeout');continue;}
      if(!p.playing){waiting(p.id,'Connecting WebRTC…');}
      else delete img.dataset.rtcReason;
      if(p.disconnectSince&&now-p.disconnectSince>12000){close(p,true,'network changed');continue;}
@@ -211,7 +310,7 @@
      if(!lastStatus){waiting(id,'Checking shop connection…');continue;}
      if(now-lastStatus>45000){waiting(id,'Signaling unavailable · retrying');continue;}
      if(!available.has(id)){
-       waiting(id,connected.has(id)?'Waiting for camera frames…':'Waiting for connector heartbeat…');
+       waiting(id,connected.has(id)?'Waiting for camera frames…':registered.has(id)?'Waiting for connector heartbeat…':'Camera not in active selection · check Connector');
        continue;
      }
      if(reasons.has(id))waiting(id,'Reconnecting · '+reasons.get(id));
@@ -236,12 +335,12 @@
  // Read-only local diagnostics. No credentials, SDP or IP candidates are returned.
  window.srgStreamingDiagnostics=()=>({
    cameraCount:new Set([...document.querySelectorAll('[data-cam]')].map(im=>im.dataset.cam)).size,
-   readyCount:available.size, connectedCount:connected.size, signalingAgeSeconds:lastStatus?Math.round((Date.now()-lastStatus)/1000):null, turnConfigured, turnStatus, storeId, transportVersion:"focus-turn-v2", hosted,
+   readyCount:available.size, connectedCount:connected.size, signalingAgeSeconds:lastStatus?Math.round((Date.now()-lastStatus)/1000):null, turnConfigured, turnStatus, storeId, transportVersion:"final-live-v4", serverVersion, hosted, registeredCount:registered.size, inventory:[...registered].map(id=>({id,connected:connected.has(id),ready:available.has(id)})),
    streams:[...document.querySelectorAll('[data-cam]')].map((img,index)=>{
      const p=peers.get(img.dataset.cam);
-     return {camera:index+1,ready:available.has(img.dataset.cam),
+     return {camera:index+1,id:img.dataset.cam,switching:!!p?.switching,switchable:!!p?.switchable,ready:available.has(img.dataset.cam),
        state:p?.playing?'WebRTC':p?'connecting':'waiting / reconnecting',
-       connection:p?.pc.connectionState||null,ice:p?.pc.iceConnectionState||null,
+       connection:p?.pc.connectionState||null,ice:p?.pc.iceConnectionState||null,iceGathering:p?.pc.iceGatheringState||null,iceMode:p?.iceMode||null,
        route:p?.route||null,profile:p?.profile||profileFor(img.dataset.cam),fps:p?.displayFps??p?.statsFps??null,reason:p?.playing?null:reasons.get(img.dataset.cam)||img.dataset.rtcReason||null};
    })
  });

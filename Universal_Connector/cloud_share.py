@@ -73,6 +73,7 @@ class Share:
             t.start();self.rtc.append(t)
     def run(self):
         registered=False;started_rtc=False;last={};delay=1;stage="registration"
+        last_rtc_restart=0
         interval=LOCAL_PREVIEW_INTERVAL if self.host=='127.0.0.1:8766' and not self.ai else HOSTED_SNAPSHOT_INTERVAL
         for s in self.sources.values():s.sent=0;s.relay_status='Registering'
         try:
@@ -86,12 +87,19 @@ class Share:
                         for c in self.sources.values():c.relay_status='Registered'
                         registered=True
                         if not started_rtc:
-                            self.start_rtc();started_rtc=True
+                            self.start_rtc();started_rtc=True;last_rtc_restart=tick
                             if self.ai:
                                 from edge_bridge import EdgeBridge
                                 self.edge=EdgeBridge(self.sources,self.host,self.token,self.ai_report,self.stop)
                                 self.edge.start()
                         self.report('Website authenticated. WebRTC live video starting; zone snapshots every few seconds.')
+                    # An unexpected relay exit must not leave registered cameras
+                    # indefinitely without heartbeats. Never restart over a live relay.
+                    if started_rtc and not any(t.is_alive() for t in self.rtc) and tick-last_rtc_restart>10:
+                        last_rtc_restart=tick
+                        self.rtc=[]
+                        self.report('Restarting interrupted live transport…')
+                        self.start_rtc()
                     stage='zone snapshot upload'
                     frames={};stamps={}
                     for ident,c in self.sources.items():

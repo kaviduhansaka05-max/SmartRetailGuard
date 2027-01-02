@@ -79,7 +79,7 @@ function liveMonitoring(cameras){
  if(!active.length)return `<section class="card live-empty"><span class="live-empty-icon">${icon(4)}</span><h2>No cameras connected</h2><p>Start sharing cameras from your shop connector. Detected feeds appear here automatically.</p>${button('go:4','Manage cameras','link')}</section>`;
  if(!active.some(c=>c.id===liveCam))liveCam=active[0].id;
  const count=active.length;
- const summary=`<div class="live-summary"><span class="live-dot"></span><strong>${active.filter(c=>c.online).length}/${count} cameras connected</strong></div>`;
+ const summary=`<div class="live-summary"><span class="live-dot"></span><strong>${data.hosted?count+' cameras selected':active.filter(c=>c.online).length+'/'+count+' cameras connected'}</strong></div>`;
  if(!mobileLiveLayout.matches){
    return summary+`<div class="focus-grid" style="--small-columns:${Math.min(4,Math.max(1,count-1))}">${active.map(c=>`<div class="focus-card ${c.id===liveCam?'is-focused':''}" data-focus-card="${esc(c.id)}">${preview(c)}<button class="focus-select" data-a="focus-camera:${esc(c.id)}" aria-label="View ${esc(c.name)} in large panel">Open ${esc(c.name)}</button></div>`).join('')}</div>`;
  }
@@ -313,7 +313,7 @@ async function sync(force=false){
  if(!force&&data?.store&&next.hosted&&page===1&&liveIdentity(next)===liveIdentity(data)&&document.querySelector('.live-summary')){
    data=next;
    const count=document.querySelector('.live-summary strong');
-   if(count)count.textContent=next.cams.filter(c=>c.online).length+'/'+next.cams.length+' cameras connected';
+   if(count&&!window.srgStreamingDiagnostics)count.textContent=next.cams.length+' cameras selected';
    const badge=document.querySelector('header [data-a="new"]');
    if(badge)badge.innerHTML=icon(7)+next.events.filter(x=>x.status==='New').length;
    return;

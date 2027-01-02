@@ -4,6 +4,8 @@ from urllib.parse import quote,urlsplit,urlunsplit
 import hashlib
 import time
 import threading
+import subprocess
+import sys
 from discovery import local_ip
 from onvif_media import discover_profiles,group_profiles,LoginRejected
 from rtc_connector import LatestGrid, FrameCadence, CAPTURE_FPS
@@ -74,8 +76,77 @@ def is_auth_error(e):
     text=str(e).lower()
     return any(x in text for x in ('401','403','unauthorized','forbidden','authentication failed'))
 
+# A dedicated process makes both av.open and container.close interruptible
+# from the GUI's discovery worker, even when FFmpeg ignores I/O timeouts.
+PROBE_DEADLINE = 9.0
+_PROBE_SCRIPT = r"""
+import sys
+import av
+av.logging.set_level(av.logging.PANIC)
+uri = sys.stdin.buffer.read().decode('utf-8')
+container = None
+result = b'NO'
+try:
+    container = av.open(uri, mode='r', timeout=(4.0, 4.0),
+                        options={'rtsp_transport':'tcp'})
+    stream = container.streams.video[0]
+    for frame in container.decode(stream):
+        if frame.width >= 16 and frame.height >= 16:
+            result = b'OK'
+            break
+except Exception as exc:
+    if any(x in str(exc).lower() for x in
+           ('401','403','unauthorized','forbidden','authentication failed')):
+        result = b'AUTH'
+finally:
+    # Publish the verified result BEFORE FFmpeg's potentially blocked cleanup.
+    sys.stdout.buffer.write(result)
+    sys.stdout.buffer.flush()
+    if container is not None:
+        container.close()
+"""
+
+def _isolated_probe(uri, stop, *, timeout=PROBE_DEADLINE, script=_PROBE_SCRIPT):
+    if stop.is_set():return False
+    # URI is delivered through a private pipe, never the process command line,
+    # logs or disk. Child output is restricted to fixed result codes.
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    proc=subprocess.Popen([sys.executable,'-I','-c',script],
+                          stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,creationflags=flags)
+    deadline=time.monotonic()+timeout
+    payload=uri.encode('utf-8')
+    output=b''
+    try:
+        while not stop.is_set():
+            remaining=deadline-time.monotonic()
+            if remaining<=0:break
+            try:
+                output,_=proc.communicate(input=payload,timeout=min(.2,remaining))
+                break
+            except subprocess.TimeoutExpired:
+                payload=None
+        # If FFmpeg stalls after yielding a frame, its already-flushed OK
+        # remains valid; kill only this probe process and recover its output.
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            output,_=proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            output=b''
+            for pipe in (proc.stdin,proc.stdout):
+                if pipe is not None:pipe.close()
+    if stop.is_set():return False
+    if output==b'AUTH':
+        raise LoginRejected('Camera authentication rejected. Check credentials and live-view permission.')
+    return output==b'OK'
+
 def probe(uri,stop,decoder=decode):
     if stop.is_set():return False
+    if decoder is decode:
+        return _isolated_probe(uri,stop)
+    # Injectable test decoder; production always uses process isolation.
     gen=decoder(uri)
     try:
         for _ in gen:
