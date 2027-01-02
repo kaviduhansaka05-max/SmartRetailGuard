@@ -85,6 +85,14 @@ class App:
             if not path.is_file():messagebox.showinfo('AI log','Start AI sharing to create the log.');return
             os.startfile(str(path))
         button(controls,'Open AI diagnostic log',open_ai_log).pack(fill='x',pady=2)
+        self.ai_debug=tk.BooleanVar(value=False)
+        ttk.Checkbutton(controls,text='Local AI diagnostic view (test only)',variable=self.ai_debug).pack(anchor='w',pady=2)
+        def open_ai_view():
+            path=Path(__file__).resolve().parent/'diagnostics'/'live_ai_diagnostics.html'
+            if not self.active_share() or not getattr(self.share,'ai_debug',False) or not path.is_file():
+                messagebox.showinfo('AI diagnostic view','Enable the local AI diagnostic view before sharing, then wait for the AI worker to initialize.');return
+            os.startfile(str(path))
+        button(controls,'Open live AI diagnostic view',open_ai_view).pack(fill='x',pady=2)
         def open_stream_log():
             path=Path(__file__).resolve().parent/'diagnostics'/'live_transport.log'
             if not path.is_file():messagebox.showinfo('Stream log','Start camera sharing to create the log.');return
@@ -297,7 +305,7 @@ class App:
         if not messagebox.askyesno('Confirm authorized sharing',f'Share {len(enabled)} enabled camera(s) with {host}? Only proceed with the store owner’s authorization.'):return
         self.last_share_failure=None
         self.ai_status.set('AI waiting for registration' if self.ai_enabled.get() else 'AI disabled')
-        self.share=Share(host,token,enabled,lambda msg:self.events.put((None,'share',msg)),ai=self.ai_enabled.get(),ai_report=lambda msg:self.events.put((None,'ai',msg)))
+        self.share=Share(host,token,enabled,lambda msg:self.events.put((None,'share',msg)),ai=self.ai_enabled.get(),ai_debug=self.ai_debug.get(),ai_report=lambda msg:self.events.put((None,'ai',msg)))
         self.share.start();self.token.set('');self.sharebtn.configure(text='Stop website sharing');self.status.set('Registering cameras with your website…')
     def disconnect(self):
         if self.busy is not None:self.cancel()

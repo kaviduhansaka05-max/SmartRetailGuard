@@ -226,6 +226,9 @@ class LabLogic(SiteLogic):
         annotations,events=st['engine'].update(idx,people,candidates,scene_objects=objects)
         early,near=observe(st,idx,m.rates['concealment'],people,objects,annotations)
         # Preserve engine diagnostics across normal runs; no rule changes.
+        if self.item.get('live') and hasattr(st['engine'],'expired_diagnostics'):
+            # Expired records are reporting history only, not evidence used by rules.
+            del st['engine'].expired_diagnostics[:-64]
         diagnostics=st['engine'].diagnostics()
         self.metrics['concealment']={'hands':len(hands),'objects':len(objects),'candidates':len(candidates),
             'raw_full_objects':len(obj_array),'full_kept':full_count,'size_removed':size_removed,
@@ -244,6 +247,12 @@ class LabLogic(SiteLogic):
         m.base.draw_doh(marked,[v for v in objects if v.get('source')=='hand_roi'],'ROI object',(255,200,70))
         if near:
             cv2.putText(marked,'Object near estimated pocket - review only',(10,max(20,h-18)),cv2.FONT_HERSHEY_SIMPLEX,.48,(0,220,255),2)
+        if self.item.get('diagnostic_overlay'):
+            # These are genuine model outputs from this exact sample.
+            m.con.draw_zones(marked,people)
+            for pid,person in people.items():
+                for wrist in person.get('wrists',{}).values():
+                    cv2.circle(marked,tuple(map(int,wrist)),4,(180,60,255),-1)
         tagged=[('concealment',e) for e in events]+early
         attach_evidence(st,idx,packet,people,annotations,tagged,m.rates['concealment'],cv2)
         return tagged,marked

@@ -12,9 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE=Path(__file__).resolve().parent
 
 class EdgeBridge:
-    def __init__(self,sources,host,token,report,stop):
+    def __init__(self,sources,host,token,report,stop,debug=False):
         self.sources=dict(sources);self.host=host;self.token=token
-        self.report=report;self.stop=stop;self.proc=None;self.server=None
+        self.report=report;self.stop=stop;self.debug=bool(debug);self.proc=None;self.server=None
         self.key=secrets.token_urlsafe(32)
     def handler(self):
         bridge=self
@@ -58,9 +58,14 @@ class EdgeBridge:
             self.server=ThreadingHTTPServer(('127.0.0.1',0),self.handler())
             self.server.daemon_threads=True
             threading.Thread(target=self.server.serve_forever,daemon=True).start()
-            env=dict(os.environ,SRG_ENGINE_CACHE=str(cache),PYTHONUNBUFFERED='1',YOLO_AUTOINSTALL='false')
+            env=dict(os.environ,SRG_ENGINE_CACHE=str(cache),PYTHONUNBUFFERED='1',YOLO_AUTOINSTALL='false',SRG_AI_DEBUG='1' if self.debug else '0')
             logs=HERE/'diagnostics';logs.mkdir(exist_ok=True)
-            with (logs/'native_adaptive_live.log').open('ab') as log:
+            log_path=logs/'native_adaptive_live.log'
+            if log_path.exists() and log_path.stat().st_size>8_000_000:
+                try:log_path.replace(logs/'native_adaptive_live.previous.log')
+                except OSError:pass
+            with log_path.open('ab') as log:
+                log.write(('\n=== AI session '+time.strftime('%Y-%m-%d %H:%M:%S')+' | diagnostics v1 ===\n').encode());log.flush()
                 self.proc=subprocess.Popen([str(py),'-u',str(HERE/'native_adaptive'/'live_worker.py')],
                    stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,cwd=str(HERE/'native_adaptive'),
                    env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -78,6 +83,10 @@ class EdgeBridge:
             if self.proc and self.proc.poll() is None:
                 try:self.proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:self.proc.terminate();self.proc.wait(timeout=5)
+            try:
+                (HERE/'diagnostics'/'live_ai_diagnostics.html').unlink(missing_ok=True)
+                (HERE/'diagnostics'/'live_ai_diagnostics.tmp').unlink(missing_ok=True)
+            except OSError:pass
             self.token=''
     def start(self):
         threading.Thread(target=self.run,name='SRG-edge-supervisor',daemon=True).start()

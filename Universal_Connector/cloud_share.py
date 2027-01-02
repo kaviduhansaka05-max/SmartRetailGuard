@@ -58,9 +58,9 @@ def encode(image):
     return base64.b64encode(f.getvalue()).decode('ascii')
 
 class Share:
-    def __init__(self,host,token,sources,report,post_fn=post,relay_fn=relay,ai=False,ai_report=None):
+    def __init__(self,host,token,sources,report,post_fn=post,relay_fn=relay,ai=False,ai_report=None,ai_debug=False):
         self.host=website_host(host);self.token=token;self.sources=dict(sources)
-        self.report=report;self.post=post_fn;self.relay=relay_fn;self.ai=ai;self.edge=None;self.ai_report=ai_report or report
+        self.report=report;self.post=post_fn;self.relay=relay_fn;self.ai=ai;self.ai_debug=bool(ai and ai_debug);self.edge=None;self.ai_report=ai_report or report
         if not 1<=len(self.sources)<=5:raise ValueError("Select one to five enabled cameras.")
         self.stop=threading.Event();self.thread=None;self.rtc=[];self.failure=None
     def start(self):
@@ -90,7 +90,7 @@ class Share:
                             self.start_rtc();started_rtc=True;last_rtc_restart=tick
                             if self.ai:
                                 from edge_bridge import EdgeBridge
-                                self.edge=EdgeBridge(self.sources,self.host,self.token,self.ai_report,self.stop)
+                                self.edge=EdgeBridge(self.sources,self.host,self.token,self.ai_report,self.stop,debug=self.ai_debug)
                                 self.edge.start()
                         self.report('Website authenticated. WebRTC live video starting; zone snapshots every few seconds.')
                     # An unexpected relay exit must not leave registered cameras

@@ -72,6 +72,10 @@ def normalize(doc):
             raise ValueError('Cashier and customer queue rectangles must not overlap')
     return {'role':role,'zones':out}
 
+def default_camera_config(camera, active):
+    # Explicit stored roles still override this default (including explicit off).
+    return {'name':camera['name'],'role':'floor' if camera['id'] in active else 'off','zones':[]}
+
 def queue_recommendation(avg):
     n=math.floor(avg+.5)
     if n<=2:return 'Normal','One cashier is manageable.'
@@ -186,7 +190,8 @@ def install(app,db,notify,mail):
     def registered(c,cid):
         return rows(c,'SELECT name FROM srg_cameras WHERE store_id=:s AND id=:i',s=g.store_id,i=cid).scalar()
     def configs(c):
-        result={x['id']:{'name':x['name'],'role':'off','zones':[]} for x in rows(c,'SELECT id,name FROM srg_cameras WHERE store_id=:s',s=g.store_id).mappings()}
+        active=live_selection.get(c,g.store_id) or set()
+        result={x['id']:default_camera_config(x,active) for x in rows(c,'SELECT id,name FROM srg_cameras WHERE store_id=:s',s=g.store_id).mappings()}
         for x in rows(c,'SELECT camera_id,config FROM srg_ai_config WHERE store_id=:s',s=g.store_id).mappings():
             if x['camera_id'] in result:result[x['camera_id']].update(json.loads(x['config']))
         return result
