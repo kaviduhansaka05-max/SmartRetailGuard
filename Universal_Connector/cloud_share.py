@@ -13,6 +13,8 @@ from rtc_connector import relay
 
 MAX_BATCH=16
 MAX_BODY=5_500_000
+HOSTED_SNAPSHOT_INTERVAL=5.0 # zone setup and authorized snapshots only
+LOCAL_PREVIEW_INTERVAL=.25 # preserve standalone legacy analysis
 class HttpStatus(Exception):
     def __init__(self,status):
         self.status=status
@@ -71,12 +73,14 @@ class Share:
             t.start();self.rtc.append(t)
     def run(self):
         registered=False;started_rtc=False;last={};delay=1;stage="registration"
+        interval=LOCAL_PREVIEW_INTERVAL if self.host=='127.0.0.1:8766' and not self.ai else HOSTED_SNAPSHOT_INTERVAL
         for s in self.sources.values():s.sent=0;s.relay_status='Registering'
         try:
             while not self.stop.is_set():
                 tick=time.monotonic()
                 try:
                     if not registered:
+                        stage='registration'
                         self.report(f"Registering {len(self.sources)} selected cameras…")
                         self.post(self.host,self.token,'/api/live-cameras',{'cameras':[{'camera_id':i,'display_name':c.name} for i,c in self.sources.items()]})
                         for c in self.sources.values():c.relay_status='Registered'
@@ -87,7 +91,8 @@ class Share:
                                 from edge_bridge import EdgeBridge
                                 self.edge=EdgeBridge(self.sources,self.host,self.token,self.ai_report,self.stop)
                                 self.edge.start()
-                        self.report('Website authenticated. Streaming live camera frames.')
+                        self.report('Website authenticated. WebRTC live video starting; zone snapshots every few seconds.')
+                    stage='zone snapshot upload'
                     frames={};stamps={}
                     for ident,c in self.sources.items():
                         im,stamp=c.buffer.read()
@@ -97,14 +102,18 @@ class Share:
                         frames[ident]=encode(im);stamps[ident]=stamp
                     for batch in batches(frames):
                         if self.stop.is_set():return
-                        stage="video upload"
+                        stage="zone snapshot upload"
                         self.post(self.host,self.token,'/api/ingest-batch',{'frames':batch})
                         for ident in batch:
                             last[ident]=stamps[ident]
-                            self.sources[ident].sent+=1;self.sources[ident].relay_status='Sharing'
+                            self.sources[ident].sent+=1;self.sources[ident].relay_status='Snapshot ready'
                     delay=1
-                    self.stop.wait(max(.02,.25-(time.monotonic()-tick)))
+                    self.stop.wait(max(.02,interval-(time.monotonic()-tick)))
                 except HttpStatus as e:
+                    if registered and stage=="zone snapshot upload" and e.status not in (401,403):
+                        self.report(f"Zone snapshot upload HTTP {e.status}; live video remains independent.")
+                        self.stop.wait(delay);delay=min(20,delay*2)
+                        continue
                     error=f'HTTP {e.status} during {stage}'
                     if e.status in (401,403):
                         self.failure=error+' â€” device token rejected. Check the correct store token.'
@@ -121,6 +130,10 @@ class Share:
                     self.report(error+' Â· retrying automatically.')
                     self.stop.wait(delay);delay=min(20,delay*2)
                 except Exception as e:
+                    if registered and stage=="zone snapshot upload" and not isinstance(e,ssl.SSLCertVerificationError):
+                        self.report(f"Zone snapshot upload interrupted ({type(e).__name__}); live video remains independent.")
+                        self.stop.wait(delay);delay=min(20,delay*2)
+                        continue
                     if isinstance(e,ssl.SSLCertVerificationError):
                         self.failure='TLS certificate verification failed. Check Windows date/time and website certificate.'
                         for c in self.sources.values():c.relay_status='TLS verification failed'

@@ -69,26 +69,29 @@ function aiText(c){
 }
 function preview(c){
  if(!c)return '<section class=card><h2>Camera preview</h2><div class=view><div>'+icon(4)+'<br>No camera connected</div></div>'+button('connect','+ Connect camera','primary')+'</section>'
- return `<section class=card><div class=spread><b>${esc(c.name)}</b><span class="pill ${c.online?'green':''}" data-rate="${esc(c.id)}">${c.online?'● Live':'Offline'}</span></div><div class=view>${c.online?'<img alt="Camera preview" data-cam="'+c.id+'" src="/frame/'+c.id+'?v='+c.ts+'">':'Waiting for the shop connector'}</div><div class=spread><small>${esc(c.zone||'No zone')} · ${esc(c.id)}</small>${button('edit:'+c.id,'Edit camera','link')}</div><p data-ai="${c.id}">${esc(aiText(c))}</p><button type="button" data-srg-zone="${esc(c.id)}">Configure AI zones</button>${data.hosted?'':`<button type=button data-tune="${c.id}">Camera analysis</button>`}</section>`
+ return `<section class=card><div class=spread><b>${esc(c.name)}</b><span class="pill ${c.online?'green':''}" data-rate="${esc(c.id)}">${data.hosted?'Connecting live video…':c.online?'● Live':'Offline'}</span></div><div class=view>${data.hosted?'<div class="rtc-wait" data-cam="'+esc(c.id)+'" role="status">Connecting live video…</div>':c.online?'<img alt="Camera preview" data-cam="'+esc(c.id)+'" src="/frame/'+c.id+'?v='+c.ts+'">':'Waiting for the shop connector'}</div><div class=spread><small>${esc(c.zone||'No zone')} · ${esc(c.id)}</small>${button('edit:'+c.id,'Edit camera','link')}</div><p data-ai="${c.id}">${esc(aiText(c))}</p><button type="button" data-srg-zone="${esc(c.id)}">Configure AI zones</button>${data.hosted?'':`<button type=button data-tune="${c.id}">Camera analysis</button>`}</section>`
 }
 // Live monitoring uses the receiver's actual currently-online camera inventory.
 const mobileLiveLayout=window.matchMedia('(max-width: 800px)');
 let liveCam='';
 function liveMonitoring(cameras){
- const active=cameras.filter(c=>c.online);
+ const active=data.hosted?cameras:cameras.filter(c=>c.online);
  if(!active.length)return `<section class="card live-empty"><span class="live-empty-icon">${icon(4)}</span><h2>No cameras connected</h2><p>Start sharing cameras from your shop connector. Detected feeds appear here automatically.</p>${button('go:4','Manage cameras','link')}</section>`;
  if(!active.some(c=>c.id===liveCam))liveCam=active[0].id;
  const count=active.length;
- const summary=`<div class="live-summary"><span class="live-dot"></span><strong>${count} connected camera${count===1?'':'s'}</strong></div>`;
+ const summary=`<div class="live-summary"><span class="live-dot"></span><strong>${active.filter(c=>c.online).length}/${count} cameras connected</strong></div>`;
  if(!mobileLiveLayout.matches){
-   const columns=count===1?1:count===2?2:count<=6?3:4;
-   return summary+`<div class="live-grid live-grid-${columns}">${active.map(preview).join('')}</div>`;
+   return summary+`<div class="focus-grid" style="--small-columns:${Math.min(4,Math.max(1,count-1))}">${active.map(c=>`<div class="focus-card ${c.id===liveCam?'is-focused':''}" data-focus-card="${esc(c.id)}">${preview(c)}<button class="focus-select" data-a="focus-camera:${esc(c.id)}" aria-label="View ${esc(c.name)} in large panel">Open ${esc(c.name)}</button></div>`).join('')}</div>`;
  }
  const selected=active.find(c=>c.id===liveCam);
- const tiles=count>1?`<section class="live-selector" aria-label="Choose camera"><h2>Switch camera</h2><div class="live-tiles">${active.map(c=>`<button type="button" class="live-tile ${c.id===liveCam?'is-selected':''}" data-a="focus-camera:${esc(c.id)}" aria-pressed="${c.id===liveCam}"><span class="live-thumb">${icon(4)}<img data-thumb="${esc(c.id)}" alt="" decoding="async"></span><span class="live-tile-info"><span class="live-tile-name">${esc(c.name)}</span><small>${c.id===liveCam?'Viewing now':esc(c.zone||'Live')}</small></span><span class="live-tile-indicator" aria-hidden="true">${c.id===liveCam?'✓':'›'}</span></button>`).join('')}</div></section>`:'';
+ const tiles=count>1?`<section class="live-selector" aria-label="Choose camera"><h2>Switch camera</h2><div class="live-tiles">${active.map(c=>`<button type="button" class="live-tile ${c.id===liveCam?'is-selected':''}" data-a="focus-camera:${esc(c.id)}" aria-pressed="${c.id===liveCam}"><span class="live-thumb">${icon(4)}${data.hosted?'':`<img data-thumb="${esc(c.id)}" alt="" decoding="async">`}</span><span class="live-tile-info"><span class="live-tile-name">${esc(c.name)}</span><small>${c.id===liveCam?'Viewing now':esc(c.zone||'Camera')}</small></span><span class="live-tile-indicator" aria-hidden="true">${c.id===liveCam?'✓':'›'}</span></button>`).join('')}</div></section>`:'';
  return summary+`<div class="live-focus" id="live-focus">${preview(selected)}</div>`+tiles;
 }
 mobileLiveLayout.addEventListener('change',()=>{if(data?.store&&page===1)render()});
+document.addEventListener('click',event=>{
+ const tile=event.target.closest?.('.focus-card:not(.is-focused) .view');
+ if(tile)tile.closest('.focus-card')?.querySelector('.focus-select')?.click();
+});
 function metrics(es){return '<div class=metrics>'+[[4,'Online cameras',data.cams.filter(c=>c.online).length+'/'+data.cams.length],[2,'Open reviews',es.filter(x=>['New','Reviewing'].includes(x.status)).length],[8,'Shop floor',es.filter(x=>x.kind==='Shop floor').length],[5,'Cashier',es.filter(x=>x.kind==='Cashier').length]].map(([i,t,n])=>`<section class=card><span class=tile>${icon(i)}</span><div><small>${t}</small><strong>${n}</strong></div></section>`).join('')+'</div>'}
 function filtered(){return data.events.filter(x=>(!since||day(x.created)>=since)&&(!until||day(x.created)<=until)&&(['All',x.kind,x.status,x.risk].includes(filter))&&[...Object.values(x),alertTitle(x),alertDetails(x)].join(' ').toLowerCase().includes(search.toLowerCase()))}
 let analyticsReport=null;
@@ -191,7 +194,7 @@ function showCameraSetup(){
 
  <p>Enter the website address and device token in the Universal Connector. Share your enabled cameras and keep the connector running on the shop computer.</p>
 
- <p>WebRTC provides live streaming when available. JPEG fallback remains available if WebRTC cannot connect.</p>
+ <p>Live video uses WebRTC. If the connection fails, the tile reconnects instead of displaying snapshots as live video. Camera zone configuration still uses snapshots.</p>
 
  <hr>
  <h3>5. Verify the feed</h3>
@@ -224,8 +227,16 @@ document.addEventListener('click',async e=>{
  }
  if(a==='event')window.SRGLiveAI?.evidence(id)
  if(a==='focus-camera'){
-   if(page!==1||!data.cams.some(c=>c.id===id&&c.online))return;
-   if(liveCam!==id){liveCam=id;render();}
+   if(page!==1||!data.cams.some(c=>c.id===id&&(data.hosted||c.online)))return;
+   if(liveCam!==id){
+      liveCam=id;
+      const cards=[...document.querySelectorAll('[data-focus-card]')];
+      if(cards.length){
+        // CSS ordering swaps the layout, preserving each existing video/peer.
+        for(const card of cards)card.classList.toggle('is-focused',card.dataset.focusCard===id);
+        cards.find(c=>c.dataset.focusCard===id)?.scrollIntoView({block:'start',behavior:'auto'});
+      }else render();
+   }
    $('live-focus')?.scrollIntoView({block:'start',behavior:mobileLiveLayout.matches&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches?'smooth':'auto'});
    return;
  }
@@ -296,6 +307,17 @@ async function sync(force=false){
    }
  }
  let signature=d=>JSON.stringify([d?.events,d?.cams?.map(x=>[x.id,x.name,x.zone,x.online]),d?.store])
+ // Keep video elements mounted during alert/count/heartbeat updates. Only
+ // a camera inventory, name, zone, account or explicit layout change needs a rebuild.
+ const liveIdentity=d=>JSON.stringify([d?.store,d?.email,d?.cams?.map(x=>[x.id,x.name,x.zone])]);
+ if(!force&&data?.store&&next.hosted&&page===1&&liveIdentity(next)===liveIdentity(data)&&document.querySelector('.live-summary')){
+   data=next;
+   const count=document.querySelector('.live-summary strong');
+   if(count)count.textContent=next.cams.filter(c=>c.online).length+'/'+next.cams.length+' cameras connected';
+   const badge=document.querySelector('header [data-a="new"]');
+   if(badge)badge.innerHTML=icon(7)+next.events.filter(x=>x.status==='New').length;
+   return;
+ }
  if(force||signature(next)!==signature(data)){
  if(!force&&(modal.open||document.activeElement.matches('input,textarea,select')))return
  const first=!data?.store;
@@ -324,9 +346,9 @@ async function refreshLivePreviews(){
   const box=im.getBoundingClientRect();
   return box.bottom>0&&box.top<window.innerHeight&&box.right>0&&box.left<window.innerWidth;
  };
- const primary=[...document.querySelectorAll('img[data-cam]')].filter(im=>im.dataset.rtc!=='1'&&isVisible(im)).slice(0,16);
+ const primary=(data.hosted?[]:[...document.querySelectorAll('img[data-cam]')]).filter(im=>im.dataset.rtc!=='1'&&isVisible(im)).slice(0,16);
  // Thumbnail tiles are snapshots, not extra WebRTC peers. Request them at most every 3s.
- const thumbs=now-lastThumbBatch>=3000?[...document.querySelectorAll('img[data-thumb]')].filter(isVisible).slice(0,16):[];
+ const thumbs=!data.hosted&&now-lastThumbBatch>=5000?[...document.querySelectorAll('img[data-thumb]')].filter(isVisible).slice(0,16):[];
  const visible=[...primary,...thumbs];
  const known=Object.create(null);
  for(const im of visible){
@@ -369,9 +391,9 @@ async function refreshLivePreviews(){
  }catch(err){
   // A stale server or lost owner session must not cause overlapping requests.
   nextBatchRetry=Date.now()+Math.min(10000,1000*2**Math.min(batchFailure,3))
-  if(++batchFailure===3)toast('Live preview interrupted. Reconnecting automatically.')
+  if(++batchFailure===3&&!data.hosted)toast('Live preview interrupted. Reconnecting automatically.')
  }finally{clearTimeout(timeout);batchBusy=false}
 }
 sync(true);setInterval(()=>{if(data?.store&&!document.hidden)sync()},5000)
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&data?.store)sync()})
-setInterval(refreshLivePreviews,80)
+setInterval(refreshLivePreviews,200)

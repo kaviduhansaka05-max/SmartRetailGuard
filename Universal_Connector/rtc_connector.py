@@ -1,5 +1,7 @@
 """WebRTC sender for direct, independently decoded camera frames."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import http.client
 import json
 import secrets
@@ -11,6 +13,22 @@ from fractions import Fraction
 CAPTURE_FPS = 30
 WEBRTC_FPS = 25
 WEBRTC_SIZE = (960, 540)
+PREVIEW_FPS = 8
+PREVIEW_SIZE = (480, 270)
+def stream_budget(profile):
+    return (PREVIEW_FPS,PREVIEW_SIZE) if profile=="preview" else (WEBRTC_FPS,WEBRTC_SIZE)
+SIGNAL_POLL_INTERVAL = 1.0
+SIGNAL_GRACE_SECONDS = 75
+
+def safe_log(message):
+    # No SDP, passwords, tokens, URLs, IP addresses or camera IDs.
+    try:
+        path=Path(__file__).resolve().parent/'diagnostics'/'live_transport.log'
+        path.parent.mkdir(parents=True,exist_ok=True)
+        if path.exists() and path.stat().st_size>1_000_000: path.replace(path.with_suffix('.previous.log'))
+        with path.open('a',encoding='utf-8') as f: f.write(time.strftime('%Y-%m-%d %H:%M:%S')+' '+message+'\n')
+    except OSError: pass
+
 
 class FrameCadence:
     """Deadline-based sampling, without systematically halving near-target FPS."""
@@ -37,30 +55,39 @@ class LatestGrid:
             return self.frame, self.stamp
 
 def relay(host, token, sources, stop, report):
-    """Run on its own thread. Legacy JPEG sender and Tk never await WebRTC."""
+    """Run on its own thread, independently of AI and zone snapshots."""
     try:
         from aiortc import RTCPeerConnection, RTCConfiguration, RTCIceServer, RTCSessionDescription, VideoStreamTrack
         from aiortc.mediastreams import MediaStreamError
         from av import VideoFrame
     except ImportError:
-        report('WebRTC dependencies missing; using JPEG fallback.')
+        report('WebRTC dependencies missing. Run the connector dependency setup.');safe_log('dependencies missing')
         return
     connector = secrets.token_urlsafe(24)
+    connections=threading.local()
     def post(path, data):
-        c = (http.client.HTTPConnection if host == "127.0.0.1:8766" else http.client.HTTPSConnection)(host, timeout=8)
+        # One reusable HTTPS connection per worker. Never share a connection
+        # across simultaneous signaling requests.
+        c=getattr(connections,'connection',None)
+        if c is None:
+            c=(http.client.HTTPConnection if host == "127.0.0.1:8766" else http.client.HTTPSConnection)(host, timeout=8)
+            connections.connection=c
         try:
             c.request('POST', path, json.dumps(data), {'Content-Type':'application/json','Authorization':'Bearer '+token})
             r = c.getresponse()
+            payload=r.read()
             if r.status != 200:
                 raise RuntimeError('HTTP '+str(r.status))
-            return json.loads(r.read())
-        finally:
-            c.close()
+            return json.loads(payload)
+        except Exception:
+            c.close();connections.connection=None
+            raise
 
     class CameraTrack(VideoStreamTrack):
-        def __init__(self, source):
+        def __init__(self, source, profile="focus"):
             super().__init__()
             self.source = source
+            self.profile=profile
             self.start = time.monotonic()
             self.next = self.start
             self.last_pts = -1
@@ -70,7 +97,7 @@ def relay(host, token, sources, stop, report):
                 raise MediaStreamError
             await asyncio.sleep(max(0,self.next-time.monotonic()))
             # Do not encode the same capture repeatedly to claim a higher FPS.
-            deadline = time.monotonic() + 4
+            deadline = time.monotonic() + 15
             while not stop.is_set() and self.readyState == 'live':
                 im, stamp = self.source.read()
                 if im is not None and stamp != self.last_stamp and time.monotonic()-stamp < 4:
@@ -81,13 +108,14 @@ def relay(host, token, sources, stop, report):
             else:
                 raise MediaStreamError
             self.last_stamp = stamp
-            self.next = max(self.next + 1/WEBRTC_FPS, time.monotonic())
+            fps,size=stream_budget(self.profile)
+            self.next = max(self.next + 1/fps, time.monotonic())
             def convert():
                 # Shared capture images are immutable. Resize only if required.
                 crop=im
-                if crop.width>WEBRTC_SIZE[0] or crop.height>WEBRTC_SIZE[1]:
+                if crop.width>size[0] or crop.height>size[1]:
                     crop=im.copy()
-                    crop.thumbnail(WEBRTC_SIZE)
+                    crop.thumbnail(size)
                 w,h=crop.size
                 if w%2 or h%2:
                     crop=crop.crop((0,0,w-w%2,h-h%2))
@@ -98,38 +126,55 @@ def relay(host, token, sources, stop, report):
             return frame
 
     async def main():
-        peers, jobs = {}, {}
+        peers, jobs, tracks = {}, {}, {}
+        # Heartbeats cannot be queued behind encoding or concurrent ICE jobs.
+        loop=asyncio.get_running_loop()
+        heartbeat_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='srg-heartbeat')
+        answer_pool=ThreadPoolExecutor(max_workers=3,thread_name_prefix='srg-answer')
+        async def signal(path, body, heartbeat=False):
+            return await loop.run_in_executor(heartbeat_pool if heartbeat else answer_pool,post,path,body)
         async def make(offer, ice):
             sid=offer['id']
-            pc=RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**x) for x in ice]))
-            peers[sid]=pc
+            pc=None
             try:
+                pc=RTCPeerConnection(RTCConfiguration(iceServers=[RTCIceServer(**x) for x in ice]))
+                peers[sid]=pc
+                @pc.on('connectionstatechange')
+                async def changed():
+                    safe_log('peer state '+pc.connectionState+' | active peers '+str(len(peers)))
                 await pc.setRemoteDescription(RTCSessionDescription(sdp=offer['sdp'],type='offer'))
-                pc.addTrack(CameraTrack(sources[offer['camera']]))
+                track=CameraTrack(sources[offer['camera']],offer.get('profile','focus'))
+                tracks[sid]=track
+                pc.addTrack(track)
                 await pc.setLocalDescription(await pc.createAnswer())
                 if stop.is_set():
                     return
-                await asyncio.to_thread(post,'/api/rtc/answer',{'id':sid,'connector':connector,'sdp':pc.localDescription.sdp})
+                await signal('/api/rtc/answer',{'id':sid,'connector':connector,'sdp':pc.localDescription.sdp})
             except Exception as e:
-                report('WebRTC negotiation failed: '+type(e).__name__+'; JPEG fallback available.')
-                await pc.close()
-                try: await asyncio.to_thread(post,'/api/rtc/answer',{'id':sid,'connector':connector,'failed':True})
+                report('WebRTC negotiation failed: '+type(e).__name__+'; reconnecting.')
+                safe_log('negotiation failed '+type(e).__name__)
+                if pc is not None:await pc.close()
+                try: await signal('/api/rtc/answer',{'id':sid,'connector':connector,'failed':True})
                 except Exception: pass
         failures=0
         failure_started=None
+        last_log=0
         try:
             while not stop.is_set():
                 try:
                     ready=[i for i,s in sources.items() if time.monotonic()-s.read()[1]<3]
-                    if not ready:
-                        await asyncio.sleep(.5)
-                        continue
-                    result=await asyncio.to_thread(post,'/api/rtc/poll',{'connector':connector,'cameras':ready})
-                    if failures or not peers:
-                        report('WebRTC ready · open Live monitoring for video.')
+                    # Report all selected IDs even when capture is temporarily stale.
+                    # The server uses ready separately for availability, not session leases.
+                    result=await signal('/api/rtc/poll',{'connector':connector,'cameras':list(sources),'ready':ready},heartbeat=True)
+                    now=time.monotonic()
+                    if failures or now-last_log>=15:
+                        msg=f'WebRTC heartbeat OK | {len(ready)}/{len(sources)} camera feeds fresh | {len(peers)} peers | TURN '+('configured' if any('username' in x for x in result.get('iceServers',[])) else 'not configured')
+                        report(msg);safe_log(msg);last_log=now
                     failures=0
                     failure_started=None
                     active=set(result['active'])
+                    for sid,profile in result.get('profiles',{}).items():
+                        if sid in tracks and profile in ('focus','preview'):tracks[sid].profile=profile
                     for sid, pc in list(peers.items()):
                         if sid not in active or pc.connectionState in ('failed','closed'):
                             task=jobs.pop(sid,None)
@@ -137,26 +182,39 @@ def relay(host, token, sources, stop, report):
                             if task: await asyncio.gather(task,return_exceptions=True)
                             await pc.close()
                             peers.pop(sid,None)
+                            tracks.pop(sid,None)
+                    for sid, task in list(jobs.items()):
+                        if task.done() and sid not in peers:
+                            jobs.pop(sid,None)
                     for offer in result['offers']:
                         sid=offer['id']
                         if sid not in peers and sid not in jobs and offer['camera'] in sources:
                             jobs[sid]=asyncio.create_task(make(offer, result.get("iceServers", [])))
                 except Exception as e:
                     failures+=1
+                    if failures==1 or failures%5==0:
+                        # RuntimeError contains only our HTTP status, not user data.
+                        detail=str(e) if isinstance(e,RuntimeError) and str(e).startswith('HTTP ') else type(e).__name__
+                        safe_log('heartbeat failed: '+detail)
+                    if isinstance(e,RuntimeError) and str(e) in ('HTTP 401','HTTP 403'):
+                        report('Website rejected device token; reconnect with a valid token.')
+                        stop.set();break
                     if failures==1:
                         failure_started=time.monotonic()
                         report('WebRTC signaling unavailable; retaining existing streams while reconnecting.')
-                    if failures>=3 and time.monotonic()-failure_started>=25:
+                    if failures>=3 and time.monotonic()-failure_started>=SIGNAL_GRACE_SECONDS:
                         for task in jobs.values():task.cancel()
                         await asyncio.gather(*jobs.values(),return_exceptions=True)
                         await asyncio.gather(*(p.close() for p in peers.values()),return_exceptions=True)
-                        jobs.clear();peers.clear()
-                await asyncio.sleep(.5 if failures==0 else 1)
+                        jobs.clear();peers.clear();tracks.clear()
+                await asyncio.sleep(SIGNAL_POLL_INTERVAL if failures==0 else 1)
         finally:
             for task in jobs.values():task.cancel()
             await asyncio.gather(*jobs.values(),return_exceptions=True)
             await asyncio.gather(*(p.close() for p in peers.values()),return_exceptions=True)
-            try:await asyncio.to_thread(post,'/api/rtc/stop',{'connector':connector,'cameras':list(sources)})
+            try:await signal('/api/rtc/stop',{'connector':connector,'cameras':list(sources)},heartbeat=True)
             except Exception:pass
+            heartbeat_pool.shutdown(wait=False,cancel_futures=True)
+            answer_pool.shutdown(wait=False,cancel_futures=True)
     try:asyncio.run(main())
-    except Exception as e:report('WebRTC stopped: '+type(e).__name__+'; JPEG fallback remains active.')
+    except Exception as e:report('WebRTC stopped: '+type(e).__name__+'; restart sharing.');safe_log('relay stopped '+type(e).__name__)

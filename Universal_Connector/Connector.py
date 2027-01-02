@@ -85,6 +85,11 @@ class App:
             if not path.is_file():messagebox.showinfo('AI log','Start AI sharing to create the log.');return
             os.startfile(str(path))
         button(controls,'Open AI diagnostic log',open_ai_log).pack(fill='x',pady=2)
+        def open_stream_log():
+            path=Path(__file__).resolve().parent/'diagnostics'/'live_transport.log'
+            if not path.is_file():messagebox.showinfo('Stream log','Start camera sharing to create the log.');return
+            os.startfile(str(path))
+        button(controls,'Open stream diagnostic log',open_stream_log).pack(fill='x',pady=2)
         self.sharebtn=button(controls,'Share enabled cameras to website',self.toggle_share,True);self.sharebtn.pack(fill='x',pady=(9,3))
         button(controls,'Disconnect all cameras',self.disconnect).pack(fill='x',pady=3)
         tk.Label(controls,text='Minimize this window safely. Keep the PC powered and online; closing stops sharing.',bg=PANEL,fg=MUTED,wraplength=270,justify='left').pack(fill='x',pady=6)
@@ -97,7 +102,7 @@ class App:
         self.preview=tk.Label(right,text='No live video yet',bg='#060c16',fg=MUTED,font=('Segoe UI',15));self.preview.pack(fill='both',expand=True)
         treearea=tk.Frame(right,bg=BG);treearea.pack(fill='x',pady=8)
         self.table=ttk.Treeview(treearea,columns=('id','name','mode','stream','state','share','frames'),show='headings',height=8,selectmode='browse')
-        for key,title,width in [('id','Camera ID',140),('name','Camera name',120),('mode','Adapter',110),('stream','Stream',85),('state','Video status',150),('share','Website',110),('frames','Frames',65)]:
+        for key,title,width in [('id','Camera ID',140),('name','Camera name',120),('mode','Adapter',110),('stream','Stream',85),('state','Video status',150),('share','Website',110),('frames','Snapshots',82)]:
             self.table.heading(key,text=title);self.table.column(key,width=width,minwidth=50,stretch=True)
         ys=ttk.Scrollbar(treearea,orient='vertical',command=self.table.yview);xs=ttk.Scrollbar(treearea,orient='horizontal',command=self.table.xview)
         self.table.configure(yscrollcommand=ys.set,xscrollcommand=xs.set)
